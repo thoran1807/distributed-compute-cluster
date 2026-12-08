@@ -68,7 +68,7 @@ static bool depends_on(const JobInfo *j, int job_id) {
 
 /* unlock WAITING jobs when all dependencies finish COMPLETED, or cascade-cancel downstream DAG on failure; caller holds queue_lock */
 void scheduler_check_dependencies(SchedulerContext *ctx, int finished_job_id, JobState new_state) {
-        if (new_state == JOB_STATE_COMPLETED) {
+    if (new_state == JOB_STATE_COMPLETED) {
         /* check every WAITING job that listed finished_job_id as a dependency */
         for (int i = 0; i < ctx->queue_count; i++) {
             JobInfo *j = &ctx->queue[i];

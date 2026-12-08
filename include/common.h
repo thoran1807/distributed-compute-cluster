@@ -32,7 +32,6 @@
 #define HEARTBEAT_DEAD_MISSES       3
 #define MIGRATE_GRACE_MS            2000    /* SIGTERM -> SIGKILL window */
 #define AGING_INTERVAL_SEC          10
-#define TELEMETRY_INTERVAL_MS       500
 
 /* sizes and limits */
 #define SCHEDULER_LOG_BUF_SIZE      (64 * 1024)     /* newest output kept per job */

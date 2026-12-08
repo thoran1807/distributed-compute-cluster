@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+          - name: address and undefined behaviour sanitizers
+            sanitize: address,undefined
+          - name: thread sanitizer
+            sanitize: thread
+          - name: root worker
+            sudo: sudo
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Allow ThreadSanitizer to map its shadow memory
+        if: matrix.sanitize == 'thread'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Build
+        run: make -j"$(nproc)" SANITIZE=${{ matrix.sanitize }}
+
+      - name: Test
+        run: ${{ matrix.sudo }} make test SANITIZE=${{ matrix.sanitize }}
