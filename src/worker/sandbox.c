@@ -61,6 +61,10 @@ int sandbox_init(void) {
     return base_fd >= 0 && fchmod(base_fd, 0711) == 0 ? 0 : -1;
 }
 
+const char *sandbox_root(void) {
+    return base_path;
+}
+
 /* delete name inside parent_fd without ever following a symlink */
 static void remove_tree(int parent_fd, const char *name) {
     int fd = openat(parent_fd, name, DIR_FLAGS);

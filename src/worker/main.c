@@ -242,6 +242,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: cannot set up the cache or sandbox directory: %s\n", strerror(errno));
         return 1;
     }
+    log_line(worker_tag, "Job directory: %s", sandbox_root());
     if (geteuid() != 0) {
         log_line(worker_tag, "Warning: Running without sudo/root. Jobs will run without privilege-dropping.");
     }

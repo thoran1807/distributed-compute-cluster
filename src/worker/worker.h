@@ -30,6 +30,7 @@ typedef struct {
 
 int sandbox_init(void);
 void sandbox_cleanup(void);
+const char *sandbox_root(void);
 /* returns 0, or -1 with a reason in error */
 int sandbox_start(const SandboxSpec *spec, Sandbox *sandbox, char *error, size_t error_len);
 /* the process must already be reaped */
@@ -53,6 +54,9 @@ typedef struct {
 
 /* total the usage of every process in each of the given process groups */
 void telemetry_sample(const pid_t *groups, Usage *usage, size_t count);
+/* memory of a group with each shared page counted once, or resident if that is unavailable.
+ * Slower than telemetry_sample(), which counts a shared page once per process */
+uint64_t telemetry_proportional_bytes(pid_t group, uint64_t resident);
 int telemetry_cpu_load(void);
 /* lower the advertised capacity to what the machine really has */
 void telemetry_clamp_to_hardware(int *cores, int *ram_mb);

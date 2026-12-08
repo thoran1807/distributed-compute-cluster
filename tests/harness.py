@@ -80,6 +80,9 @@ class Process:
         self.reader.join(timeout=5)
         self.proc.stdin.close()
         self.proc.stdout.close()
+        # a killed worker cannot remove its own job directory
+        for path in re.findall(r"Job directory: (/tmp/dcc-worker-\w+)", self.output):
+            shutil.rmtree(path, ignore_errors=True)
         report = SANITIZER_REPORT.search(self.output)
         if report:
             raise AssertionError("sanitizer report: " + self.output[report.start():][:4000])

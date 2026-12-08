@@ -25,6 +25,10 @@ class Isolation(ClusterTest):
         _, status, _ = self.run_job("./testjob forkleak", "FAILED")
         self.assertIn("Memory limit exceeded", status)
 
+    def test_memory_shared_by_forked_processes_is_counted_once(self):
+        self.start_worker()
+        self.run_job("./testjob forkshare", ram=128)
+
     def test_no_process_outlives_its_job(self):
         self.start_worker()
         shared = tempfile.mkdtemp(dir=self.tmp)

@@ -2,6 +2,7 @@
 #include "worker.h"
 #include "log.h"
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +30,11 @@ void telemetry_sample(const pid_t *groups, Usage *usage, size_t count) {
             usage[i].cpu_ms += (info.pti_total_user + info.pti_total_system) / 1000000;
         }
     }
+}
+
+uint64_t telemetry_proportional_bytes(pid_t group, uint64_t resident) {
+    (void)group;
+    return resident;
 }
 
 #else
@@ -74,6 +80,34 @@ void telemetry_sample(const pid_t *groups, Usage *usage, size_t count) {
         }
     }
     if (proc) closedir(proc);
+}
+
+uint64_t telemetry_proportional_bytes(pid_t group, uint64_t resident) {
+    uint64_t total_kb = 0;
+    DIR *proc = opendir("/proc");
+    if (!proc) return resident;
+
+    for (struct dirent *entry; (entry = readdir(proc));) {
+        pid_t pid = (pid_t)atoi(entry->d_name);
+        if (pid <= 0 || getpgid(pid) != group) continue;
+
+        char path[64], line[128];
+        snprintf(path, sizeof(path), "/proc/%d/smaps_rollup", (int)pid);
+        FILE *file = fopen(path, "r");
+        if (!file) {
+            if (errno != EACCES && errno != EPERM) continue;    /* it just exited */
+            closedir(proc);
+            return resident;
+        }
+        unsigned long long kb;
+        while (fgets(line, sizeof(line), file)) {
+            if (sscanf(line, "Pss: %llu", &kb) == 1) total_kb += kb;
+        }
+        fclose(file);
+    }
+
+    closedir(proc);
+    return total_kb * 1024;
 }
 
 #endif

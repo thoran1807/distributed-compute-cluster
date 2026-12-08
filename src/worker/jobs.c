@@ -415,6 +415,10 @@ static void sample_usage(void) {
     telemetry_sample(groups, usage, count);
     for (size_t i = 0; i < count; i++) {
         if (!usage[i].processes) continue;      /* keep the last figures of an exited job */
+        /* forked processes share pages, so look closer before calling a job over its limit */
+        if (usage[i].processes > 1 && usage[i].ram_bytes > (uint64_t)sampled[i]->ram_limit_mb << 20) {
+            usage[i].ram_bytes = telemetry_proportional_bytes(groups[i], usage[i].ram_bytes);
+        }
         sampled[i]->usage = usage[i];
         uint32_t ram_mb = (uint32_t)(usage[i].ram_bytes >> 20);
         if (ram_mb > sampled[i]->peak_ram_mb) sampled[i]->peak_ram_mb = ram_mb;

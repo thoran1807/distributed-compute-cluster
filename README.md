@@ -190,7 +190,7 @@ This is built for a **trusted network**. Know these before running it anywhere e
 - **The sandbox is not a container.** It uses an unprivileged user and resource limits, without
   namespaces or cgroups. Jobs are separated from the host account, not from each other, and a process
   that starts its own session escapes cleanup and memory accounting.
-- **Without root, jobs run as the worker's own user.**
+- **Without root, jobs run as the worker's own user**, with no limit on process count.
 - **State is in memory.** Restarting the scheduler forgets queued jobs.
 
 ## Project layout

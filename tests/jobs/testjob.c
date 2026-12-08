@@ -70,6 +70,18 @@ int main(int argc, char **argv) {
             _exit(0);
         }
         wait(NULL);
+    } else if (strcmp(mode, "forkshare") == 0) {
+        /* four children share one block of memory with their parent */
+        char *p = malloc(40 << 20);
+        if (!p) return 1;
+        memset(p, 1, 40 << 20);
+        for (int i = 0; i < 4; i++) {
+            if (fork() == 0) {
+                sleep(2);
+                _exit(0);
+            }
+        }
+        while (wait(NULL) > 0) {}
     } else if (strcmp(mode, "count") == 0) {
         return count(n);
     } else if (strcmp(mode, "orphan") == 0 && argc > 2) {

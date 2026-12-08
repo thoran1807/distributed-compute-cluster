@@ -118,6 +118,6 @@ worker, so:
 Each job is its own process group with limits on CPU time and address space, plus a process count
 limit under a root worker (the kernel counts it per user). The worker
 also enforces wall-clock time and totals resident memory across the whole group, so forking does not
-escape the memory limit. When the main process exits, the rest of the group is killed.
+escape the memory limit; pages shared between those processes are counted once. When the main process exits, the rest of the group is killed.
 
 See [Limitations](../README.md#limitations) for what this does not protect against.
