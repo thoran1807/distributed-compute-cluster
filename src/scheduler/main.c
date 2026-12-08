@@ -23,6 +23,10 @@ int main(int argc, char *argv[]) {
     }
 
     int port = atoi(argv[1]);
+    if (port < 1 || port > 65535) {
+        fprintf(stderr, "Error: Invalid port '%s'.\n", argv[1]);
+        return 1;
+    }
     const char *algo_str = argv[2];
     SchedAlgo algo = SCHED_ALGO_FIFO;
     if (strcmp(algo_str, "PRIORITY") == 0) {
@@ -51,8 +55,8 @@ int main(int argc, char *argv[]) {
 
     log_line("SCHEDULER", "Started on port %d. Algorithm: %s", port, algo_str);
 
-    /* start background UDP discovery responder (empty IP tells peers to use packet source IP) */
-    if (start_discovery_responder(discovery_port, port, "") == 0) {
+    /* answer UDP discovery probes */
+    if (start_discovery_responder(discovery_port, port) == 0) {
         log_line("SCHEDULER", "Discovery responder listening on UDP port %d.", discovery_port);
     } else {
         log_line("SCHEDULER", "Warning: Failed to start discovery responder on UDP port %d.", discovery_port);
@@ -60,7 +64,7 @@ int main(int argc, char *argv[]) {
 
     /* initialize scheduler queues, locks, and TCP accept/watchdog/schedule threads */
     SchedulerContext ctx;
-    if (scheduler_init(&ctx, port, algo, discovery_port) < 0) {
+    if (scheduler_init(&ctx, port, algo) < 0) {
         stop_discovery_responder();
         return 1;
     }

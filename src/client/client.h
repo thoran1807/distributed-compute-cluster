@@ -1,28 +1,24 @@
 #ifndef DCC_CLIENT_H
 #define DCC_CLIENT_H
 
-#include <signal.h>
 #include <stdbool.h>
-#include <stdint.h>
-#include "common.h"
 #include "protocol.h"
 
-extern volatile sig_atomic_t g_got_sigint;
-extern volatile sig_atomic_t g_in_follow_mode;
+/* send a request and wait for its reply, printing any events that arrive first.
+ * returns 0 on success; the caller frees *reply, which may be NULL */
+int client_request(int fd, uint16_t type, const void *payload, uint32_t len,
+                   uint16_t reply_type, MsgHeader *hdr, void **reply);
 
-void client_sigint_handler(int sig);
-int client_wait_for_response(int sock_fd, uint16_t expected_type, MsgHeader *hdr_out, void **payload_out);
+/* parse a whole string as an integer in [min, max] */
+bool parse_int(const char *text, long min, long max, int *out);
 
-void client_handle_nodes_cmd(int sock_fd);
-void client_handle_submit_cmd(int sock_fd, const char *username, const char *cmd_line);
-void client_handle_status_cmd(int sock_fd, const char *cmd_line);
-void client_handle_logs_cmd(int sock_fd, const char *cmd_line);
-void client_handle_cancel_cmd(int sock_fd, const char *username, const char *cmd_line);
-void client_handle_migrate_cmd(int sock_fd, const char *username, const char *cmd_line);
-void client_handle_crons_cmd(int sock_fd);
-void client_handle_cancel_cron_cmd(int sock_fd, const char *username, const char *cmd_line);
+/* returns true when the user asked to quit. the line is modified */
+bool client_run_command(int fd, char *line);
 
-/* returns 1 to quit client loop, 0 to stay at prompt */
-int client_dispatch_command(int sock_fd, const char *username, const char *line);
+void client_cmd_submit(int fd, char *args);
+void client_cmd_logs(int fd, char *args);
+
+/* Ctrl+C stops `logs -f` instead of ending the client */
+void client_install_sigint_handler(void);
 
 #endif

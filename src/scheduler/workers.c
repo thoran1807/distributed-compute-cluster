@@ -1,11 +1,8 @@
-#include "sched_internal.h"
+#include "scheduler.h"
 #include "log.h"
-#include "socket_helper.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
-#include <arpa/inet.h>
 
 /* return freed cores/RAM/GPU back to worker pool and clamp to physical totals */
 void scheduler_credit_worker_resources(WorkerInfo *w, const JobInfo *job) {
@@ -20,35 +17,13 @@ void scheduler_credit_worker_resources(WorkerInfo *w, const JobInfo *job) {
 }
 
 /* look up a worker struct by its numeric worker ID (caller holds workers_lock) */
-WorkerInfo *scheduler_find_worker_by_id(SchedulerContext *ctx, int worker_id) {
+WorkerInfo *scheduler_find_worker(SchedulerContext *ctx, int worker_id) {
     for (int i = 0; i < ctx->num_workers; i++) {
         if (ctx->workers[i].id == worker_id) {
             return &ctx->workers[i];
         }
     }
     return NULL;
-}
-
-/* replace worker's cache index with the inventory it sent, caller holds workers_lock */
-void scheduler_apply_cache_report(SchedulerContext *ctx, int worker_id, const void *data, size_t len) {
-    if (len < sizeof(WorkerCacheReportPayload)) return;
-    const WorkerCacheReportPayload *rp = (const WorkerCacheReportPayload *)data;
-    int count = ntohl(rp->cached_count);
-    if (count < 0 || count > 1000 ||
-        len < sizeof(WorkerCacheReportPayload) + (size_t)count * sizeof(WorkerCacheEntry)) {
-        return;
-    }
-
-    const WorkerCacheEntry *entries =
-        (const WorkerCacheEntry *)((const char *)data + sizeof(WorkerCacheReportPayload));
-    scheduler_worker_clear_cached_hashes(ctx, worker_id);
-    for (int c = 0; c < count; c++) {
-        char hash[MAX_HASH_LEN];
-        memcpy(hash, entries[c].binary_hash, sizeof(hash));
-        hash[sizeof(hash) - 1] = '\0';
-        scheduler_worker_add_cached_hash(ctx, worker_id, hash);
-    }
-    log_line("SCHEDULER", "Worker %d reported %d cached binaries.", worker_id, count);
 }
 
 /* tell only the users whose jobs are running on this worker, caller holds workers_lock */
@@ -65,17 +40,28 @@ void scheduler_notify_worker_owners(SchedulerContext *ctx, int worker_id, const 
                       ctx->queue[k].assigned_worker_id == worker_id &&
                       strcmp(ctx->queue[k].user, j->user) == 0;
         }
-        if (!already) scheduler_broadcast_event_to_user(ctx, j->user, j->id, text);
+        if (!already) scheduler_notify_user(ctx, j->user, text);
     }
     pthread_mutex_unlock(&ctx->queue_lock);
 }
 
-/* register a newly connected worker, assign unique ID >= 1001, and wake scheduler */
-int scheduler_register_worker(SchedulerContext *ctx, int sock_fd, const WorkerRegisterReqPayload *req,
-                              size_t req_len, const char *ip, int port) {
+/* add a worker, reply with its id, and return that id, or -1 if it cannot be accepted */
+int scheduler_register_worker(SchedulerContext *ctx, int sock_fd, const RegisterPayload *req,
+                              size_t req_len) {
+    int cores = (int)from_be32(req->cores);
+    int ram_mb = (int)from_be32(req->ram_mb);
+    int gpu = (int)from_be32(req->gpu);
+    uint32_t cached = from_be32(req->cached_count);
+    if (cores < 1 || cores > MAX_CORES || ram_mb < 1 || ram_mb > MAX_RAM_MB ||
+        gpu < 0 || gpu > MAX_GPUS || cached > MAX_CACHE_ENTRIES ||
+        req_len < sizeof(*req) + (size_t)cached * HASH_LEN) {
+        log_line("SCHEDULER", "Rejected a worker registration with invalid values");
+        return -1;
+    }
+
     pthread_mutex_lock(&ctx->workers_lock);
 
-    /* when the table is full, recycle the oldest DEAD entry */
+    /* when the table is full, reuse a DEAD entry */
     int slot = -1;
     if (ctx->num_workers < MAX_WORKERS) {
         slot = ctx->num_workers++;
@@ -91,51 +77,27 @@ int scheduler_register_worker(SchedulerContext *ctx, int sock_fd, const WorkerRe
     if (ctx->worker_caches[slot]) ctx->worker_caches[slot]->count = 0;
 
     int id = ctx->next_worker_id++;
-    WorkerInfo *w = &ctx->workers[slot];
-    memset(w, 0, sizeof(*w));
-    w->id = id;
-    w->state = WORKER_STATE_ALIVE;
+    ctx->workers[slot] = (WorkerInfo){
+        .id = id,
+        .state = WORKER_STATE_ALIVE,
+        .cores_total = cores, .cores_free = cores,
+        .ram_total_mb = ram_mb, .ram_free_mb = ram_mb,
+        .gpu_total = gpu, .gpu_free = gpu,
+        .last_heartbeat_ms = monotonic_ms(),
+        .sock_fd = sock_fd,
+    };
+    log_line("SCHEDULER", "Worker %d connected. Cores: %d, RAM: %dMB, GPU: %d", id, cores, ram_mb, gpu);
 
-    /* unpack capacity fields (network byte order with host-order sanity guard) */
-    int cores = (int)ntohl(req->cores);
-    if (cores <= 0 || cores > 1024) cores = req->cores;
-    int ram_mb = (int)ntohl(req->ram_mb);
-    if (ram_mb <= 0 || ram_mb > 10000000) ram_mb = req->ram_mb;
-    int gpu = (int)ntohl(req->gpu);
-    if (gpu < 0 || gpu > 256) gpu = req->gpu;
-
-    /* initialize total and free capacities identically since worker starts idle */
-    w->cores_total = cores;
-    w->cores_free = cores;
-    w->ram_total_mb = ram_mb;
-    w->ram_free_mb = ram_mb;
-    w->gpu_total = gpu;
-    w->gpu_free = gpu;
-    w->cpu_load = 0;
-    w->running_jobs = 0;
-    w->missed_heartbeats = 0;
-    w->last_heartbeat_ms = monotonic_ms();
-    w->sock_fd = sock_fd;
-    if (ip) strncpy(w->ip, ip, sizeof(w->ip) - 1);
-    w->port = port;
-
-    log_line("SCHEDULER", "Worker %d connected. Cores: %d, RAM: %dMB, GPU: %d",
-             w->id, w->cores_total, w->ram_total_mb, w->gpu_total);
-
-    /* the id reply goes into the send queue before any dispatch can */
-    WorkerRegisterRespPayload resp;
-    memset(&resp, 0, sizeof(resp));
-    resp.worker_id = htonl(id);
+    /* the id reply is queued before any dispatch can be */
+    IdPayload resp = { to_be32((uint32_t)id) };
     scheduler_conn_send(sock_fd, MSG_WORKER_REGISTER_RESP, STATUS_OK, &resp, sizeof(resp));
 
-    /* a reconnecting worker lists its cache with the request, before it can be picked */
-    if (req_len > sizeof(*req)) {
-        scheduler_apply_cache_report(ctx, id, (const char *)req + sizeof(*req), req_len - sizeof(*req));
-        w->skip_next_report = true;
+    /* a reconnecting worker lists its cache here, before it can be chosen for a job */
+    if (cached > 0) {
+        scheduler_apply_cache_report(ctx, id, (const char (*)[HASH_LEN])(req + 1), cached);
     }
 
     pthread_mutex_unlock(&ctx->workers_lock);
-    /* trigger immediate dispatch round in case queued jobs fit this new worker */
     scheduler_trigger_scheduling(ctx);
     return id;
 }
@@ -146,7 +108,7 @@ static void scheduler_handle_worker_death(SchedulerContext *ctx, int worker_id) 
     pthread_mutex_lock(&ctx->queue_lock);
 
     /* a dead worker holds nothing any more */
-    WorkerInfo *w = scheduler_find_worker_by_id(ctx, worker_id);
+    WorkerInfo *w = scheduler_find_worker(ctx, worker_id);
     if (w) {
         w->cores_free = w->cores_total;
         w->ram_free_mb = w->ram_total_mb;
@@ -160,7 +122,7 @@ static void scheduler_handle_worker_death(SchedulerContext *ctx, int worker_id) 
         /* kill confirmations from this worker will never arrive now */
         if (job->stop_pending_worker_id == worker_id) {
             job->stop_pending_worker_id = 0;
-            if (scheduler_job_is_finished(job->state)) scheduler_notify_log_subscribers_eof(ctx, job->id);
+            if (scheduler_job_is_finished(job->state)) scheduler_close_job_data(ctx, job->id);
         }
 
         if (job->state != JOB_STATE_RUNNING || job->assigned_worker_id != worker_id) continue;
@@ -170,10 +132,10 @@ static void scheduler_handle_worker_death(SchedulerContext *ctx, int worker_id) 
             scheduler_requeue_job(job);
             job->migrated_from_worker_id = worker_id;
             log_line("SCHEDULER", "Job %d RUNNING -> QUEUED (migrating Worker %d died)", job->id, worker_id);
-            char evt[160];
+            char evt[192];
             snprintf(evt, sizeof(evt), "[Event] Job %d stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%d.",
-                     job->id, worker_id, job->latest_checkpoint_num);
-            scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
+                     job->id, worker_id, job->checkpoint_num);
+            scheduler_notify_user(ctx, job->user, evt);
             continue;
         }
 
@@ -181,16 +143,15 @@ static void scheduler_handle_worker_death(SchedulerContext *ctx, int worker_id) 
         if (job->attempts >= MAX_RETRY_ATTEMPTS) {
             /* exhausted all retry attempts -> mark permanently failed and cascade DAG */
             job->state = JOB_STATE_FAILED_PERMANENT;
-            job->end_time = time(NULL);
             snprintf(job->diagnosis, sizeof(job->diagnosis), "Worker %d died (exceeded %d retries)",
                      worker_id, MAX_RETRY_ATTEMPTS);
             log_line("SCHEDULER", "Job %d RUNNING -> LOST -> FAILED_PERMANENT", job->id);
             char evt[128];
             snprintf(evt, sizeof(evt), "[Event] Job %d FAILED_PERMANENT (exceeded %d retries).",
                      job->id, MAX_RETRY_ATTEMPTS);
-            scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
-            scheduler_notify_log_subscribers_eof(ctx, job->id);
-            scheduler_check_dependencies_on_job_transition(ctx, job->id, JOB_STATE_FAILED_PERMANENT);
+            scheduler_notify_user(ctx, job->user, evt);
+            scheduler_close_job_data(ctx, job->id);
+            scheduler_check_dependencies(ctx, job->id, JOB_STATE_FAILED_PERMANENT);
         } else {
             /* requeue on remaining healthy workers (retains latest checkpoint for seamless resume) */
             scheduler_requeue_job(job);
@@ -198,7 +159,7 @@ static void scheduler_handle_worker_death(SchedulerContext *ctx, int worker_id) 
             char evt[128];
             snprintf(evt, sizeof(evt), "[Event] Job %d (attempt %d) moved back to QUEUED.",
                      job->id, job->attempts);
-            scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
+            scheduler_notify_user(ctx, job->user, evt);
         }
     }
     pthread_mutex_unlock(&ctx->queue_lock);
@@ -210,7 +171,7 @@ static void scheduler_handle_worker_death(SchedulerContext *ctx, int worker_id) 
 void scheduler_remove_worker(SchedulerContext *ctx, int worker_id) {
     bool became_dead = false;
     pthread_mutex_lock(&ctx->workers_lock);
-    WorkerInfo *w = scheduler_find_worker_by_id(ctx, worker_id);
+    WorkerInfo *w = scheduler_find_worker(ctx, worker_id);
     if (w) {
         w->sock_fd = -1; /* the connection thread closes the descriptor itself */
         if (w->state == WORKER_STATE_DRAINING && w->running_jobs == 0) {
@@ -243,7 +204,6 @@ void scheduler_remove_worker(SchedulerContext *ctx, int worker_id) {
 
 /* sweep heartbeats periodically (1 miss -> SUSPECTED, 3 misses ~6s -> DEAD) */
 void scheduler_check_worker_heartbeats(SchedulerContext *ctx) {
-    if (!ctx) return;
     uint64_t now = monotonic_ms();
 
     /* collect dead IDs under workers_lock, then run job rescue afterwards */
@@ -259,7 +219,6 @@ void scheduler_check_worker_heartbeats(SchedulerContext *ctx) {
         int missed = elapsed > HEARTBEAT_GRACE_MS
                          ? (int)((elapsed - HEARTBEAT_GRACE_MS) / (HEARTBEAT_INTERVAL_SEC * 1000))
                          : 0;
-        w->missed_heartbeats = missed;
 
         if (missed >= HEARTBEAT_DEAD_MISSES) {
             /* 3 consecutive missed heartbeats (~6s) -> mark DEAD and cut the socket */

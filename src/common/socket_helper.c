@@ -54,30 +54,19 @@ int recv_all(int fd, void *buf, size_t len) {
     return (int)total_recvd;
 }
 
-/* serialize big-endian MsgHeader + optional payload onto TCP stream */
 int send_msg(int fd, uint16_t msg_type, uint16_t status, const void *payload, uint32_t payload_len) {
-    MsgHeader hdr;
-    hdr.magic = htonl(PROTO_MAGIC);
-    hdr.msg_type = htons(msg_type);
-    hdr.status = htons(status);
-    hdr.payload_len = htonl(payload_len);
+    WireHeader hdr = wire_header(msg_type, status, payload_len);
 
-    if (payload_len == 0 || payload == NULL) {
-        return send_all(fd, &hdr, sizeof(hdr));
-    }
-
-    /* coalesce small frames into a single send() to cut syscall overhead */
-    if (sizeof(hdr) + payload_len <= 65536) {
-        char buf[sizeof(hdr) + payload_len];
+    /* small frames go out in one send() */
+    if (payload_len > 0 && payload_len <= 4096) {
+        char buf[sizeof(hdr) + 4096];
         memcpy(buf, &hdr, sizeof(hdr));
         memcpy(buf + sizeof(hdr), payload, payload_len);
         return send_all(fd, buf, sizeof(hdr) + payload_len);
     }
 
-    if (send_all(fd, &hdr, sizeof(hdr)) < 0) {
-        return -1;
-    }
-    return send_all(fd, payload, payload_len);
+    if (send_all(fd, &hdr, sizeof(hdr)) < 0) return -1;
+    return payload_len > 0 ? send_all(fd, payload, payload_len) : 0;
 }
 
 /* receive len bytes in pieces, running tick() between them so heartbeats keep flowing */
@@ -98,60 +87,31 @@ static int recv_all_tick(int fd, char *buf, size_t len, void (*tick)(void *), vo
     return (int)got;
 }
 
-/* read one MsgHeader frame and allocate null-terminated payload buffer if payload_out is non-NULL */
-int recv_msg(int fd, MsgHeader *hdr_out, void **payload_out) {
-    return recv_msg_tick(fd, hdr_out, payload_out, NULL, NULL);
+int recv_msg(int fd, MsgHeader *hdr_out, void **payload_out, uint32_t max_len) {
+    return recv_msg_tick(fd, hdr_out, payload_out, max_len, NULL, NULL);
 }
 
-int recv_msg_tick(int fd, MsgHeader *hdr_out, void **payload_out, void (*tick)(void *), void *arg) {
-    MsgHeader hdr;
-    int res = recv_all(fd, &hdr, sizeof(hdr));
-    if (res <= 0) {
-        return res; /* 0 = clean disconnect, -1 = socket error */
-    }
+int recv_msg_tick(int fd, MsgHeader *hdr_out, void **payload_out, uint32_t max_len,
+                  void (*tick)(void *), void *arg) {
+    *payload_out = NULL;
+    WireHeader wire;
+    int res = recv_all(fd, &wire, sizeof(wire));
+    if (res <= 0) return res;
 
-    /* convert header fields back to host byte order and verify PROTO_MAGIC */
-    hdr.magic = ntohl(hdr.magic);
-    hdr.msg_type = ntohs(hdr.msg_type);
-    hdr.status = ntohs(hdr.status);
-    hdr.payload_len = ntohl(hdr.payload_len);
+    hdr_out->msg_type = from_be16(wire.msg_type);
+    hdr_out->status = from_be16(wire.status);
+    hdr_out->payload_len = from_be32(wire.payload_len);
+    if (from_be32(wire.magic) != PROTO_MAGIC || hdr_out->payload_len > max_len) return -1;
+    if (hdr_out->payload_len == 0) return 1;
 
-    if (hdr.magic != PROTO_MAGIC || hdr.payload_len > MAX_FRAME_PAYLOAD) {
+    char *buf = malloc((size_t)hdr_out->payload_len + 1);
+    if (!buf) return -1;
+    if (recv_all_tick(fd, buf, hdr_out->payload_len, tick, arg) <= 0) {
+        free(buf);
         return -1;
     }
-
-    if (hdr_out) {
-        *hdr_out = hdr;
-    }
-
-    if (payload_out) {
-        *payload_out = NULL;
-        if (hdr.payload_len > 0) {
-            void *buf = malloc(hdr.payload_len + 1);
-            if (!buf) {
-                return -1;
-            }
-            if (recv_all_tick(fd, buf, hdr.payload_len, tick, arg) <= 0) {
-                free(buf);
-                return -1;
-            }
-            /* null-terminate trailing byte so string payloads are always safe */
-            ((char *)buf)[hdr.payload_len] = '\0';
-            *payload_out = buf;
-        }
-    } else if (hdr.payload_len > 0) {
-        /* drain unwanted payload so subsequent frames stay aligned on MsgHeader boundary */
-        char scratch[512];
-        uint32_t remaining = hdr.payload_len;
-        while (remaining > 0) {
-            size_t to_read = remaining < sizeof(scratch) ? remaining : sizeof(scratch);
-            if (recv_all(fd, scratch, to_read) <= 0) {
-                return -1;
-            }
-            remaining -= to_read;
-        }
-    }
-
+    buf[hdr_out->payload_len] = '\0';
+    *payload_out = buf;
     return 1;
 }
 
@@ -257,14 +217,6 @@ int set_socket_timeout(int fd, int timeout_sec) {
         return -1;
     }
     return 0;
-}
-
-/* toggle O_NONBLOCK flag on an existing socket descriptor */
-int set_socket_nonblocking(int fd, bool nonblock) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) return -1;
-    flags = nonblock ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
-    return fcntl(fd, F_SETFL, flags);
 }
 
 /* open a UDP socket enabled for SO_BROADCAST discovery probes */

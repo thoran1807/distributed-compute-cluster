@@ -1,19 +1,16 @@
-#include "sched_internal.h"
-#include "socket_helper.h"
+/* Decide which queued job runs where, and wake up whenever that answer might change. */
+#include "scheduler.h"
 #include "log.h"
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/time.h>
-#include <arpa/inet.h>
+#include <unistd.h>
 
-/* bump scheduling epoch and wake scheduler thread immediately */
 void scheduler_trigger_scheduling(SchedulerContext *ctx) {
-    if (!ctx) return;
-    pthread_mutex_lock(&ctx->queue_lock);
-    ctx->schedule_epoch++;
-    pthread_cond_signal(&ctx->schedule_cond);
-    pthread_mutex_unlock(&ctx->queue_lock);
+    /* a full pipe already guarantees a wake-up */
+    ssize_t ignored = write(ctx->wake_pipe[1], "", 1);
+    (void)ignored;
 }
 
 /* worker ranking tiebreaker: idle > binary already cached > lower CPU load > fewer jobs > lower worker ID */
@@ -96,16 +93,15 @@ static void log_quota_skip(SchedulerContext *ctx, const JobInfo *job, const JobI
 
 /* kill one victim on worker, free its resources and put it back in the queue */
 static void preempt_job(SchedulerContext *ctx, WorkerInfo *w, JobInfo *victim, const JobInfo *p1) {
-    JobKillPayload kp;
-    kp.job_id = htonl(victim->id);
-    scheduler_conn_send(w->sock_fd, MSG_WORKER_JOB_KILL, STATUS_OK, &kp, sizeof(kp));
+    IdPayload kill_order = { to_be32((uint32_t)victim->id) };
+    scheduler_conn_send(w->sock_fd, MSG_WORKER_JOB_KILL, STATUS_OK, &kill_order, sizeof(kill_order));
     scheduler_credit_worker_resources(w, victim);
 
     scheduler_requeue_job(victim);
     victim->assigned_worker_id = -1;
     /* pinned until the P1 job starts, and not restarted before the old copy is confirmed dead */
     victim->held_by_preemption = true;
-    victim->preempted_by_p1_job_id = p1->id;
+    victim->preempted_by_job_id = p1->id;
     victim->stop_pending_worker_id = w->id;
 
     log_line("SCHEDULER", "Job %d preempted Job %d on Worker %d", p1->id, victim->id, w->id);
@@ -114,7 +110,7 @@ static void preempt_job(SchedulerContext *ctx, WorkerInfo *w, JobInfo *victim, c
     char v_evt[256];
     snprintf(v_evt, sizeof(v_evt), "[Event] Job %d preempted by Job %d, moved back to QUEUED.",
              victim->id, p1->id);
-    scheduler_broadcast_event_to_user(ctx, victim->user, victim->id, v_evt);
+    scheduler_notify_user(ctx, victim->user, v_evt);
 }
 
 /* explain why best beat runner_up */
@@ -145,7 +141,8 @@ static void describe_choice(const SchedulerContext *ctx, const JobInfo *job, con
     }
 }
 
-/* start job on worker: reserve resources, then queue checkpoint and dispatch frames */
+/* reserve the worker's resources and send it the job, with its checkpoint and, unless it is
+ * already cached there, the program itself */
 static void dispatch_job(SchedulerContext *ctx, JobInfo *job, WorkerInfo *best, const char *reason) {
     best->cores_free -= job->cores_req;
     best->ram_free_mb -= job->ram_req_mb;
@@ -154,75 +151,53 @@ static void dispatch_job(SchedulerContext *ctx, JobInfo *job, WorkerInfo *best, 
 
     job->state = JOB_STATE_RUNNING;
     job->assigned_worker_id = best->id;
-    job->start_time = time(NULL);
     job->migrated_from_worker_id = 0;
 
     log_line("SCHEDULER", "Job %d -> Worker %d (%s)", job->id, best->id, reason);
     log_line("SCHEDULER", "Job %d QUEUED -> RUNNING", job->id);
 
-    /* no hash means a PATH command or a file the scheduler cannot read: run it by path */
-    bool is_path = (job->binary_hash[0] == '\0');
-    bool is_cached = !is_path && scheduler_worker_has_cached_hash(ctx, best->id, job->binary_hash);
+    uint32_t checkpoint_size = job->checkpoint ? job->checkpoint_size : 0;
+    size_t len = sizeof(DispatchPayload) + checkpoint_size;
+    DispatchPayload *dispatch = calloc(1, len);
+    if (!dispatch) {
+        scheduler_conn_shutdown(best->sock_fd);     /* the job is rescued with the worker */
+        return;
+    }
 
-    /* look up any saved checkpoint state before sending dispatch */
-    int cp_idx = job->id - 1;
-    bool has_cp = cp_idx < ctx->checkpoints_cap && ctx->job_checkpoints[cp_idx] != NULL &&
-                  ctx->job_checkpoint_sizes[cp_idx] > 0;
-    uint32_t cp_sz = has_cp ? ctx->job_checkpoint_sizes[cp_idx] : 0;
-    const char *cp_bytes = has_cp ? ctx->job_checkpoints[cp_idx] : NULL;
+    bool by_name = job->binary_hash[0] == '\0';
+    bool cached = scheduler_worker_has_cached_hash(ctx, best->id, job->binary_hash);
+    Program *program = by_name || cached ? NULL : scheduler_program_get(job->binary_hash);
 
-    /* push saved checkpoint packet first so worker writes state file before forking */
-    if (has_cp) {
-        size_t cp_msg_len = sizeof(WorkerCheckpointDataPayload) + cp_sz;
-        char *cp_msg_buf = malloc(cp_msg_len);
-        if (cp_msg_buf) {
-            WorkerCheckpointDataPayload cp_hdr;
-            memset(&cp_hdr, 0, sizeof(cp_hdr));
-            cp_hdr.worker_id = htonl(best->id);
-            cp_hdr.job_id = htonl(job->id);
-            cp_hdr.checkpoint_num = htonl(job->latest_checkpoint_num);
-            cp_hdr.checkpoint_size = htonl(cp_sz);
-            memcpy(cp_msg_buf, &cp_hdr, sizeof(cp_hdr));
-            memcpy(cp_msg_buf + sizeof(cp_hdr), cp_bytes, cp_sz);
-            scheduler_conn_send(best->sock_fd, MSG_WORKER_CHECKPOINT_DATA, STATUS_OK, cp_msg_buf, (uint32_t)cp_msg_len);
-            free(cp_msg_buf);
-        }
+    dispatch->job_id = to_be32((uint32_t)job->id);
+    dispatch->ram_mb = to_be32((uint32_t)job->ram_req_mb);
+    dispatch->time_sec = to_be32((uint32_t)job->time_limit_sec);
+    dispatch->checkpoint_num = to_be32((uint32_t)job->checkpoint_num);
+    dispatch->checkpoint_size = to_be32(checkpoint_size);
+    dispatch->program_size = to_be32(program ? program->size : 0);
+    memcpy(dispatch->hash, job->binary_hash, sizeof(dispatch->hash));
+    memcpy(dispatch->command, job->command, sizeof(dispatch->command));
+
+    if (checkpoint_size) {
+        memcpy(dispatch + 1, job->checkpoint, checkpoint_size);
         log_line("SCHEDULER", "Job %d: sent checkpoint #%d (%u bytes) -> Worker %d",
-                 job->id, job->latest_checkpoint_num, cp_sz, best->id);
+                 job->id, job->checkpoint_num, checkpoint_size, best->id);
     }
-
-    /* build fixed job dispatch header */
-    BinBlob *blob = (!is_path && !is_cached) ? scheduler_blob_get(job->binary_hash) : NULL;
-    JobDispatchPayload dp;
-    memset(&dp, 0, sizeof(dp));
-    dp.job_id = htonl(job->id);
-    snprintf(dp.binary_name, sizeof(dp.binary_name), "%s", job->binary_path);
-    snprintf(dp.binary_hash, sizeof(dp.binary_hash), "%s", job->binary_hash);
-    dp.cores = htonl(job->cores_req);
-    dp.ram_mb = htonl(job->ram_req_mb);
-    dp.time_sec = htonl(job->time_limit_sec);
-    dp.is_cached = is_cached;
-    dp.is_path_command = is_path;
-    dp.has_checkpoint = has_cp;
-    dp.checkpoint_size = htonl(cp_sz);
-    dp.binary_file_size = htonl(blob ? blob->size : 0);
-
-    if (is_cached) {
+    if (cached) {
         log_line("SCHEDULER", "Job %d: %s already cached (sha1 %s) on Worker %d, not sending",
-                 job->id, job->binary_path, job->binary_hash, best->id);
-    } else if (blob) {
+                 job->id, job->command, job->binary_hash, best->id);
+    } else if (program) {
         log_line("SCHEDULER", "Job %d: sent %s (%u bytes, sha1 %s) -> Worker %d",
-                 job->id, job->binary_path, blob->size, job->binary_hash, best->id);
+                 job->id, job->command, program->size, job->binary_hash, best->id);
     }
-    /* the worker will hold it once this frame arrives */
-    if (!is_path) scheduler_worker_add_cached_hash(ctx, best->id, job->binary_hash);
+    scheduler_worker_add_cached_hash(ctx, best->id, job->binary_hash);
 
-    scheduler_conn_send_dispatch(best->sock_fd, &dp, blob, cp_bytes, cp_sz);
+    scheduler_conn_send_program(best->sock_fd, MSG_WORKER_JOB_DISPATCH, dispatch, (uint32_t)len, program);
+    free(dispatch);
 }
 
-/* master scheduling pass: always lock workers_lock -> queue_lock.
- * it only decides and queues frames, nothing here waits on the network or the disk */
-void scheduler_run_scheduling_pass(SchedulerContext *ctx) {
+/* place as many queued jobs as possible. only decides and queues frames, so nothing here
+ * waits on the network or the disk */
+static void scheduler_run_scheduling_pass(SchedulerContext *ctx) {
     pthread_mutex_lock(&ctx->workers_lock);
     pthread_mutex_lock(&ctx->queue_lock);
 
@@ -277,7 +252,7 @@ void scheduler_run_scheduling_pass(SchedulerContext *ctx) {
             continue;
         }
 
-        /* fair-share: if user holds >50% cluster cores, skip when any under-quota user has a QUEUED job */
+        /* fair share: a user holding over half the cores waits while an under-quota user is queued */
         if (cluster_total_cores > 0 && get_user_running_cores(ctx, job->user) * 2 > cluster_total_cores) {
             const JobInfo *favored = NULL;
             for (int k = 0; k < num_queued && !favored; k++) {
@@ -357,7 +332,7 @@ void scheduler_run_scheduling_pass(SchedulerContext *ctx) {
         } else {
             snprintf(evt, sizeof(evt), "[Event] Job %d RUNNING on Worker %d.", job->id, best->id);
         }
-        scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
+        scheduler_notify_user(ctx, job->user, evt);
     }
 
     free(order);
@@ -365,28 +340,22 @@ void scheduler_run_scheduling_pass(SchedulerContext *ctx) {
     pthread_mutex_unlock(&ctx->workers_lock);
 }
 
-/* background scheduling thread: wakes on queue/worker signals or every 500ms for heartbeats/cron/aging */
+/* runs every 500ms for heartbeats, cron and aging, or sooner when woken */
 void *scheduler_engine_thread_fn(void *arg) {
-    SchedulerContext *ctx = (SchedulerContext *)arg;
+    SchedulerContext *ctx = arg;
 
     while (ctx->running) {
-        pthread_mutex_lock(&ctx->queue_lock);
-        struct timeval now;
-        gettimeofday(&now, NULL);
-        struct timespec timeout;
-        long nsec = now.tv_usec * 1000L + 500000000L;
-        timeout.tv_sec = now.tv_sec + nsec / 1000000000L;
-        timeout.tv_nsec = nsec % 1000000000L;
-
-        pthread_cond_timedwait(&ctx->schedule_cond, &ctx->queue_lock, &timeout);
-        pthread_mutex_unlock(&ctx->queue_lock);
-
+        struct pollfd pfd = { .fd = ctx->wake_pipe[0], .events = POLLIN };
+        if (poll(&pfd, 1, 500) > 0) {
+            char drain[256];
+            while (read(ctx->wake_pipe[0], drain, sizeof(drain)) > 0) {}
+        }
         if (!ctx->running) break;
+
         scheduler_check_worker_heartbeats(ctx);
         scheduler_check_cron_templates(ctx);
         scheduler_run_scheduling_pass(ctx);
-        scheduler_blob_collect(ctx);
+        scheduler_program_collect(ctx);
     }
-
     return NULL;
 }

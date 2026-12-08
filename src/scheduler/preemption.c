@@ -1,4 +1,4 @@
-#include "sched_internal.h"
+#include "scheduler.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,10 +9,6 @@ static int victim_compare(const void *a, const void *b) {
 
     if (j1->prio != j2->prio) {
         return j2->prio - j1->prio;
-    }
-
-    if (j1->submit_time != j2->submit_time) {
-        return (j2->submit_time > j1->submit_time) ? 1 : -1;
     }
 
     return j2->id - j1->id;
@@ -149,9 +145,9 @@ int scheduler_find_preemption_candidate(const SchedulerContext *ctx,
 void scheduler_release_preemption_holds(SchedulerContext *ctx, int p1_job_id) {
     if (!ctx || p1_job_id <= 0) return;
     for (int q = 0; q < ctx->queue_count; q++) {
-        if (ctx->queue[q].held_by_preemption && ctx->queue[q].preempted_by_p1_job_id == p1_job_id) {
+        if (ctx->queue[q].held_by_preemption && ctx->queue[q].preempted_by_job_id == p1_job_id) {
             ctx->queue[q].held_by_preemption = false;
-            ctx->queue[q].preempted_by_p1_job_id = 0;
+            ctx->queue[q].preempted_by_job_id = 0;
         }
     }
 }

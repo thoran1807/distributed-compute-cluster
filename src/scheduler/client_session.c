@@ -1,219 +1,200 @@
-#include "sched_internal.h"
+/* One logged-in client: decode each request, check it, and queue the reply. */
+#include "scheduler.h"
 #include "socket_helper.h"
 #include "log.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <arpa/inet.h>
 
-/* per-client TCP request handler loop: serve cluster queries, job commands, logs, and cron requests */
-void scheduler_handle_client_session(SchedulerContext *ctx, const char *username, int sock_fd) {
+static void send_nodes(SchedulerContext *ctx, int fd) {
+    NodeStatusItem items[MAX_WORKERS];
+
+    pthread_mutex_lock(&ctx->workers_lock);
+    int count = ctx->num_workers;
+    for (int i = 0; i < count; i++) {
+        const WorkerInfo *w = &ctx->workers[i];
+        items[i] = (NodeStatusItem){
+            .id = to_be32((uint32_t)w->id),
+            .state = to_be32(w->state),
+            .cores_free = to_be32((uint32_t)w->cores_free),
+            .cores_total = to_be32((uint32_t)w->cores_total),
+            .ram_free_mb = to_be32((uint32_t)w->ram_free_mb),
+            .ram_total_mb = to_be32((uint32_t)w->ram_total_mb),
+            .gpu_free = to_be32((uint32_t)w->gpu_free),
+            .gpu_total = to_be32((uint32_t)w->gpu_total),
+            .running_jobs = to_be32((uint32_t)w->running_jobs),
+        };
+    }
+    pthread_mutex_unlock(&ctx->workers_lock);
+
+    scheduler_conn_send(fd, MSG_NODES_RESP, STATUS_OK, items, (uint32_t)count * sizeof(items[0]));
+}
+
+static void send_crons(SchedulerContext *ctx, int fd) {
+    pthread_mutex_lock(&ctx->queue_lock);
+    int count = ctx->num_cron_templates;
+    CronListItem *items = calloc((size_t)count + 1, sizeof(*items));
+    for (int i = 0; items && i < count; i++) {
+        const CronTemplate *t = &ctx->cron_templates[i];
+        items[i].template_id = to_be32((uint32_t)t->template_id);
+        items[i].interval_sec = to_be32((uint32_t)t->interval_sec);
+        items[i].run_count = to_be32((uint32_t)t->run_count);
+        items[i].active = t->active;
+        snprintf(items[i].user, sizeof(items[i].user), "%s", t->user);
+        snprintf(items[i].command, sizeof(items[i].command), "%s", t->spec.command);
+    }
+    pthread_mutex_unlock(&ctx->queue_lock);
+
+    scheduler_conn_send(fd, MSG_CRON_LIST_RESP, items ? STATUS_OK : STATUS_ERR_GENERIC,
+                        items, items ? (uint32_t)count * sizeof(*items) : 0);
+    free(items);
+}
+
+static bool in_range(int value, int min, int max) {
+    return value >= min && value <= max;
+}
+
+/* returns NULL if the request is acceptable, otherwise why not */
+static const char *decode_submission(const SubmitPayload *req, uint32_t len, JobSpec *spec,
+                                     int *deps, int *num_deps, int *interval) {
+    if (len < sizeof(*req) || from_be32(req->program_size) != len - sizeof(*req)) {
+        return "Malformed request";
+    }
+
+    snprintf(spec->command, sizeof(spec->command), "%.*s", MAX_PATH_LEN - 1, req->command);
+    spec->cores = (int)from_be32(req->cores);
+    spec->ram_mb = (int)from_be32(req->ram_mb);
+    spec->time_limit_sec = (int)from_be32(req->time_sec);
+    spec->prio = (int)from_be32(req->prio);
+    spec->gpu = (int)from_be32(req->gpu);
+    spec->group_id = (int)from_be32(req->group_id);
+    spec->preemptible = req->preemptible != 0;
+    *interval = (int)from_be32(req->cron_interval_sec);
+    *num_deps = (int)from_be32(req->num_dependencies);
+
+    if (!spec->command[0]) return "Empty command";
+    if (!in_range(spec->cores, 1, MAX_CORES)) return "Core count out of range";
+    if (!in_range(spec->ram_mb, 1, MAX_RAM_MB)) return "RAM limit out of range";
+    if (spec->time_limit_sec < 1) return "Time limit must be positive";
+    if (!in_range(spec->prio, 1, 3)) return "Priority must be 1, 2 or 3";
+    if (!in_range(spec->gpu, 0, MAX_GPUS)) return "GPU count out of range";
+    if (spec->group_id < 0 || *interval < 0) return "Group and interval must not be negative";
+    if (!in_range(*num_deps, 0, MAX_DEPENDENCIES)) return "Too many dependencies";
+    if (*interval > 0 && *num_deps > 0) return "Cannot combine -every with -depends-on";
+
+    for (int i = 0; i < *num_deps; i++) deps[i] = (int)from_be32(req->depends_on[i]);
+    return NULL;
+}
+
+static void handle_submit(SchedulerContext *ctx, int fd, const char *user,
+                          const void *payload, uint32_t len) {
+    const SubmitPayload *req = payload;
+    JobSpec spec = {0};
+    int deps[MAX_DEPENDENCIES];
+    int num_deps = 0, interval = 0;
+    SubmitRespPayload resp = {0};
+    Program *program = NULL;
+    StatusCode status = STATUS_ERR_INVALID_REQ;
+
+    const char *problem = payload ? decode_submission(req, len, &spec, deps, &num_deps, &interval)
+                                  : "Malformed request";
+    uint32_t size = problem ? 0 : len - (uint32_t)sizeof(*req);
+    if (size > MAX_PROGRAM_BYTES) {
+        problem = "Program is too large";
+    } else if (size > 0) {
+        program = scheduler_program_add(req + 1, size);
+        if (program) {
+            memcpy(spec.binary_hash, program->hash, sizeof(spec.binary_hash));
+        } else {
+            problem = "Scheduler program store is full";
+        }
+    }
+
+    if (problem) {
+        log_line("SCHEDULER", "Submission by %s rejected (%s)", user, problem);
+        snprintf(resp.message, sizeof(resp.message), "%s", problem);
+    } else {
+        status = scheduler_submit_job(ctx, user, &spec, deps, num_deps, interval, &resp);
+    }
+
+    /* from here the queued job or cron template keeps the program alive */
+    scheduler_program_release(program);
+    scheduler_conn_send(fd, MSG_JOB_SUBMIT_RESP, status, &resp, sizeof(resp));
+}
+
+/* the id carried by a request, or 0 */
+static int request_id(const void *payload, uint32_t len) {
+    if (!payload || len < sizeof(IdPayload)) return 0;
+    uint32_t id = from_be32(((const IdPayload *)payload)->id);
+    return id <= INT_MAX ? (int)id : 0;
+}
+
+void scheduler_handle_client_session(SchedulerContext *ctx, const char *username, int fd) {
     MsgHeader hdr;
     void *payload = NULL;
 
-    while (ctx->running) {
-        int res = recv_msg(sock_fd, &hdr, &payload);
-        if (res <= 0) {
-            /* client disconnected or socket closed */
-            break;
-        }
+    while (ctx->running && recv_msg(fd, &hdr, &payload, MAX_FRAME_PAYLOAD) > 0) {
+        int id = request_id(payload, hdr.payload_len);
+        TextPayload text = {0};
 
         switch (hdr.msg_type) {
-            case MSG_NODES_REQ: {
-                /* snapshot every worker's state and free/total cores, RAM, GPU */
-                /* snapshot under the lock, queue the reply after releasing it */
-                pthread_mutex_lock(&ctx->workers_lock);
-                int count = ctx->num_workers;
-                size_t resp_size = sizeof(uint32_t) + (size_t)count * sizeof(NodeStatusItem);
-                uint8_t *resp_buf = malloc(resp_size);
-                if (resp_buf) {
-                    uint32_t count_n = htonl(count);
-                    memcpy(resp_buf, &count_n, sizeof(count_n));
-                    NodeStatusItem *items = (NodeStatusItem *)(resp_buf + sizeof(count_n));
-                    for (int i = 0; i < count; i++) {
-                        items[i].id = htonl(ctx->workers[i].id);
-                        items[i].state = htonl(ctx->workers[i].state);
-                        items[i].cores_free = htonl(ctx->workers[i].cores_free);
-                        items[i].cores_total = htonl(ctx->workers[i].cores_total);
-                        items[i].ram_free_mb = htonl(ctx->workers[i].ram_free_mb);
-                        items[i].ram_total_mb = htonl(ctx->workers[i].ram_total_mb);
-                        items[i].gpu_free = htonl(ctx->workers[i].gpu_free);
-                        items[i].gpu_total = htonl(ctx->workers[i].gpu_total);
-                        items[i].running_jobs = htonl(ctx->workers[i].running_jobs);
-                    }
-                    pthread_mutex_unlock(&ctx->workers_lock);
-                    scheduler_conn_send(sock_fd, MSG_NODES_RESP, STATUS_OK, resp_buf, (uint32_t)resp_size);
-                    free(resp_buf);
-                } else {
-                    pthread_mutex_unlock(&ctx->workers_lock);
-                    scheduler_conn_send(sock_fd, MSG_NODES_RESP, STATUS_ERR_GENERIC, NULL, 0);
-                }
+            case MSG_NODES_REQ:
+                send_nodes(ctx, fd);
                 break;
-            }
-            case MSG_JOB_SUBMIT_REQ: {
-                /* submit single/group/dependency/cron job under connected client username */
-                if (payload && hdr.payload_len >= sizeof(JobSubmitReqPayload)) {
-                    JobSubmitReqPayload *sreq = (JobSubmitReqPayload *)payload;
-                    /* the scheduler reads and hashes the program itself, before any lock */
-                    sreq->binary_path[sizeof(sreq->binary_path) - 1] = '\0';
-                    sreq->client_cwd[sizeof(sreq->client_cwd) - 1] = '\0';
-                    BinBlob *blob = scheduler_blob_load(sreq->binary_path, sreq->client_cwd);
-                    memset(sreq->binary_hash, 0, sizeof(sreq->binary_hash));
-                    if (blob) snprintf(sreq->binary_hash, sizeof(sreq->binary_hash), "%s", blob->hash);
-                    JobSubmitRespPayload sresp;
-                    memset(&sresp, 0, sizeof(sresp));
-                    int ret = scheduler_submit_job(ctx, sreq, username, &sresp);
-                    /* the queued job's hash keeps the program stored from here on */
-                    scheduler_blob_release(blob);
-                    uint16_t status = (uint16_t)ret;
-                    scheduler_conn_send(sock_fd, MSG_JOB_SUBMIT_RESP, status, &sresp, sizeof(sresp));
-                }
+            case MSG_JOB_SUBMIT_REQ:
+                handle_submit(ctx, fd, username, payload, hdr.payload_len);
                 break;
-            }
             case MSG_JOB_STATUS_REQ: {
-                /* fetch current job state, telemetry, exit/signal info, and checkpoint metadata */
-                if (payload && hdr.payload_len >= sizeof(JobStatusReqPayload)) {
-                    JobStatusReqPayload *jreq = (JobStatusReqPayload *)payload;
-                    int jid = ntohl(jreq->job_id);
-                    if (jid <= 0) jid = jreq->job_id;
-                    JobStatusRespPayload jresp;
-                    int ret = scheduler_get_job_status(ctx, jid, &jresp);
-                    uint16_t status = (ret == STATUS_OK) ? STATUS_OK : STATUS_ERR_NOT_FOUND;
-                    scheduler_conn_send(sock_fd, MSG_JOB_STATUS_RESP, status, &jresp, sizeof(jresp));
-                }
+                JobStatusPayload status = {0};
+                bool found = scheduler_get_job_status(ctx, id, &status);
+                scheduler_conn_send(fd, MSG_JOB_STATUS_RESP,
+                                    found ? STATUS_OK : STATUS_ERR_NOT_FOUND, &status, sizeof(status));
                 break;
             }
-            case MSG_LOGS_REQ: {
-                /* dump buffered output and optionally subscribe for live '-f' chunks until terminal state */
-                if (payload && hdr.payload_len >= sizeof(JobLogsReqPayload)) {
-                    JobLogsReqPayload *lreq = (JobLogsReqPayload *)payload;
-                    int jid = ntohl(lreq->job_id);
-                    if (jid <= 0) jid = lreq->job_id;
+            case MSG_LOGS_REQ:
+                if (payload && hdr.payload_len >= sizeof(LogsReqPayload)) {
+                    const LogsReqPayload *req = payload;
+                    int job_id = (int)from_be32(req->job_id);
                     log_line("SCHEDULER", "Client '%s' %s Job %d logs",
-                             username, lreq->follow ? "following" : "requested", jid);
-                    scheduler_serve_logs(ctx, sock_fd, jid, lreq->follow);
+                             username, req->follow ? "following" : "requested", job_id);
+                    scheduler_serve_logs(ctx, fd, job_id, req->follow != 0);
                 }
                 break;
-            }
-            case MSG_LOGS_UNSUB_REQ: {
-                /* ctrl+c in follow mode: stop streaming, ack after anything already queued */
-                scheduler_unsubscribe_logs(ctx, sock_fd);
-                scheduler_conn_send(sock_fd, MSG_LOGS_UNSUB_ACK, STATUS_OK, NULL, 0);
+            case MSG_LOGS_UNSUB_REQ:
+                /* the ack queues behind any output already on its way */
+                scheduler_unfollow(ctx, fd);
+                scheduler_conn_send(fd, MSG_LOGS_UNSUB_ACK, STATUS_OK, NULL, 0);
                 break;
-            }
             case MSG_CANCEL_REQ: {
-                /* cancel a queued, waiting, or running job */
-                if (payload && hdr.payload_len >= sizeof(JobCancelReqPayload)) {
-                    JobCancelReqPayload *creq = (JobCancelReqPayload *)payload;
-                    int jid = ntohl(creq->job_id);
-                    if (jid <= 0) jid = creq->job_id;
-                    const char *user = username; /* the logged-in identity, not what the frame claims */
-                    JobCancelRespPayload cresp;
-                    memset(&cresp, 0, sizeof(cresp));
-                    cresp.job_id = htonl(jid);
-                    int ret = scheduler_cancel_job(ctx, jid, user, cresp.message, sizeof(cresp.message));
-                    uint16_t status = STATUS_OK;
-                    if (ret == STATUS_ERR_NOT_FOUND) {
-                        status = STATUS_ERR_NOT_FOUND;
-                    } else if (ret != STATUS_OK) {
-                        status = STATUS_ERR_INVALID_REQ;
-                    }
-                    scheduler_conn_send(sock_fd, MSG_CANCEL_RESP, status, &cresp, sizeof(cresp));
-                }
+                StatusCode status = scheduler_cancel_job(ctx, id, username,
+                                                         text.message, sizeof(text.message));
+                scheduler_conn_send(fd, MSG_CANCEL_RESP, status, &text, sizeof(text));
                 break;
             }
             case MSG_MIGRATE_REQ: {
-                /* migrate a RUNNING job off its current worker so it resumes from checkpoint elsewhere */
-                int jid = 0;
-                const char *user = username;
-                if (payload && hdr.payload_len >= sizeof(JobMigrateReqPayload)) {
-                    JobMigrateReqPayload *mreq = (JobMigrateReqPayload *)payload;
-                    jid = ntohl(mreq->job_id);
-                    if (jid <= 0) jid = mreq->job_id;
-                } else if (payload && hdr.payload_len >= sizeof(int)) {
-                    jid = ntohl(*(int *)payload);
-                    if (jid <= 0) jid = *(int *)payload;
-                }
-                if (jid > 0) {
-                    JobMigrateRespPayload mresp;
-                    memset(&mresp, 0, sizeof(mresp));
-                    mresp.job_id = htonl(jid);
-                    int from_w = 0;
-                    int cp_seq = 0;
-                    int ret = scheduler_migrate_job(ctx, jid, user, &from_w, &cp_seq, mresp.message, sizeof(mresp.message));
-                    mresp.from_worker_id = htonl(from_w);
-                    mresp.checkpoint_seq = htonl(cp_seq);
-                    uint16_t status = STATUS_OK;
-                    if (ret == STATUS_ERR_NOT_FOUND) {
-                        status = STATUS_ERR_NOT_FOUND;
-                    } else if (ret != STATUS_OK) {
-                        status = STATUS_ERR_INVALID_REQ;
-                    }
-                    scheduler_conn_send(sock_fd, MSG_MIGRATE_RESP, status, &mresp, sizeof(mresp));
-                }
+                StatusCode status = scheduler_migrate_job(ctx, id, username,
+                                                          text.message, sizeof(text.message));
+                scheduler_conn_send(fd, MSG_MIGRATE_RESP, status, &text, sizeof(text));
                 break;
             }
-            case MSG_CRON_LIST_REQ: {
-                /* return all registered cron templates and their run counts/active flags */
-                pthread_mutex_lock(&ctx->queue_lock);
-                int count = ctx->num_cron_templates;
-                size_t resp_size = sizeof(CronListRespPayload) + (size_t)count * sizeof(CronListItem);
-                uint8_t *resp_buf = malloc(resp_size);
-                if (resp_buf) {
-                    CronListRespPayload *lresp = (CronListRespPayload *)resp_buf;
-                    lresp->count = htonl(count);
-                    CronListItem *items = (CronListItem *)(resp_buf + sizeof(CronListRespPayload));
-                    for (int i = 0; i < count; i++) {
-                        CronTemplate *t = &ctx->cron_templates[i];
-                        items[i].template_id = htonl(t->template_id);
-                        items[i].interval_sec = htonl(t->interval_sec);
-                        items[i].run_count = htonl(t->run_count);
-                        snprintf(items[i].user, sizeof(items[i].user), "%s", t->user);
-                        snprintf(items[i].binary_path, sizeof(items[i].binary_path), "%s", t->binary_path);
-                        items[i].active = t->active;
-                    }
-                    pthread_mutex_unlock(&ctx->queue_lock);
-                    scheduler_conn_send(sock_fd, MSG_CRON_LIST_RESP, STATUS_OK, resp_buf, (uint32_t)resp_size);
-                    free(resp_buf);
-                } else {
-                    pthread_mutex_unlock(&ctx->queue_lock);
-                    scheduler_conn_send(sock_fd, MSG_CRON_LIST_RESP, STATUS_ERR_GENERIC, NULL, 0);
-                }
+            case MSG_CRON_LIST_REQ:
+                send_crons(ctx, fd);
                 break;
-            }
             case MSG_CRON_CANCEL_REQ: {
-                /* deactivate a repeating cron template */
-                if (payload && hdr.payload_len >= sizeof(CronCancelReqPayload)) {
-                    CronCancelReqPayload *creq = (CronCancelReqPayload *)payload;
-                    int tid = ntohl(creq->template_id);
-                    if (tid <= 0) tid = creq->template_id;
-                    const char *user = username;
-                    CronCancelRespPayload cresp;
-                    memset(&cresp, 0, sizeof(cresp));
-                    cresp.template_id = htonl(tid);
-                    int ret = scheduler_cancel_cron(ctx, tid, user, cresp.message, sizeof(cresp.message));
-                    uint16_t status = STATUS_OK;
-                    if (ret == STATUS_ERR_NOT_FOUND) {
-                        status = STATUS_ERR_NOT_FOUND;
-                    } else if (ret != STATUS_OK) {
-                        status = STATUS_ERR_INVALID_REQ;
-                    }
-                    scheduler_conn_send(sock_fd, MSG_CRON_CANCEL_RESP, status, &cresp, sizeof(cresp));
-                }
+                StatusCode status = scheduler_cancel_cron(ctx, id, username,
+                                                          text.message, sizeof(text.message));
+                scheduler_conn_send(fd, MSG_CRON_CANCEL_RESP, status, &text, sizeof(text));
                 break;
             }
             default:
                 break;
         }
 
-        if (payload) {
-            free(payload);
-            payload = NULL;
-        }
+        free(payload);
+        payload = NULL;
     }
 
-    if (payload) free(payload);
-    /* remove session entry and log subscriptions when client exits */
-    scheduler_remove_client(ctx, sock_fd);
-    (void)username;
+    free(payload);
+    scheduler_remove_client(ctx, fd);
 }

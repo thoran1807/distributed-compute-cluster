@@ -1,360 +1,280 @@
+/* Find the scheduler, register, then serve it until drained. */
 #include "worker.h"
 #include "socket_helper.h"
-#include "log.h"
-#include "job_runner.h"
-#include "cache.h"
 #include "discovery.h"
+#include "log.h"
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <signal.h>
-#include <poll.h>
-#include <errno.h>
-#include <arpa/inet.h>
-#include <sys/wait.h>
 
-static WorkerContext g_ctx;
-static JobManager g_job_mgr;
-static uint64_t g_last_heartbeat_ms;
+#define TICK_MS             100
+#define DRAIN_ACK_WAIT_MS   3000
 
-/* signal handler for Ctrl+C / SIGTERM: enter DRAINING so in-flight jobs finish cleanly */
-static void sigint_handler(int sig) {
+char worker_tag[32] = "WORKER";
+
+typedef struct {
+    int cores, ram_mb, gpu;
+    int discovery_port;
+    const char *fallback_ip;
+    int fallback_port;
+} Options;
+
+static volatile sig_atomic_t draining;
+static uint64_t last_heartbeat_ms;
+
+static void request_drain(int sig) {
     (void)sig;
-    g_ctx.draining = true;
-    /* if not registered yet, skip draining and exit main loop right away */
-    if (!g_ctx.registered) {
-        g_ctx.running = false;
-    }
+    draining = 1;
 }
 
-/* print worker CLI flags */
-static void print_usage(const char *prog_name) {
-    fprintf(stderr, "Usage: %s [<scheduler_ip> <scheduler_port>] -cores <num> -ram <MB> [-gpu <num>] [-discovery-port <port>]\n", prog_name);
+static int heartbeat_if_due(void) {
+    uint64_t now = monotonic_ms();
+    if (now - last_heartbeat_ms < HEARTBEAT_INTERVAL_SEC * 1000) return 0;
+    last_heartbeat_ms = now;
+    return jobs_send_heartbeat();
 }
 
-/* discover scheduler (or use CLI fallback), open TCP socket, register capacity, and send cache list */
-int worker_connect_and_register(WorkerContext *ctx) {
-    /* try UDP broadcast discovery first; only fall back to static IP:port after retries fail */
-    log_line("WORKER", "Looking for scheduler via UDP discovery (port %d)...", ctx->discovery_port);
-    int found = client_discover_scheduler(ctx->discovery_port, ctx->fallback_ip, ctx->fallback_port,
-                                       ctx->sched_ip, &ctx->sched_port, "worker");
-    if (found == DISCOVERY_SUCCESS) {
-        log_line("WORKER", "Scheduler found at %s:%d.", ctx->sched_ip, ctx->sched_port);
-    } else if (found == DISCOVERY_FALLBACK) {
-        log_line("WORKER", "No discovery reply, using fallback %s:%d.", ctx->sched_ip, ctx->sched_port);
-    } else {
-        log_line("WORKER", "Error: No discovery reply and no fallback address provided.");
-        return -1;
-    }
+/* keeps heartbeats flowing while a large program is still arriving */
+static void heartbeat_tick(void *arg) {
+    (void)arg;
+    heartbeat_if_due();
+}
 
-    /* establish TCP control connection to scheduler */
-    log_line("WORKER", "Connecting to scheduler at %s:%d...", ctx->sched_ip, ctx->sched_port);
-    ctx->sock_fd = connect_tcp(ctx->sched_ip, ctx->sched_port);
-    if (ctx->sock_fd < 0) {
-        log_line("WORKER", "Error: Failed to connect to scheduler at %s:%d: %s",
-                 ctx->sched_ip, ctx->sched_port, strerror(errno));
-        return -1;
-    }
+/* announce capacity and cache contents; returns the assigned id or -1 */
+static int register_worker(int fd, const Options *options) {
+    static struct {
+        RegisterPayload header;
+        char hashes[MAX_CACHE_ENTRIES][HASH_LEN];
+    } __attribute__((packed)) request;
 
-    /* send clamped worker resources in registration handshake */
-    WorkerRegisterReqPayload reg_req;
-    memset(&reg_req, 0, sizeof(reg_req));
-    reg_req.cores = htonl(ctx->cores);
-    reg_req.ram_mb = htonl(ctx->ram_mb);
-    reg_req.gpu = htonl(ctx->gpu);
+    size_t cached = cache_list(request.hashes, MAX_CACHE_ENTRIES);
+    request.header = (RegisterPayload){
+        to_be32((uint32_t)options->cores), to_be32((uint32_t)options->ram_mb),
+        to_be32((uint32_t)options->gpu), to_be32((uint32_t)cached),
+    };
 
-    /* the cache inventory travels with the request, so it is known before any dispatch */
-    size_t inv_len = 0;
-    char *inventory = worker_cache_build_report(0, &inv_len);
-    char *reg_buf = malloc(sizeof(reg_req) + inv_len);
-    size_t reg_len = sizeof(reg_req) + (inventory ? inv_len : 0);
-    if (reg_buf) {
-        memcpy(reg_buf, &reg_req, sizeof(reg_req));
-        if (inventory) memcpy(reg_buf + sizeof(reg_req), inventory, inv_len);
-    }
-    int sent = reg_buf ? send_msg(ctx->sock_fd, MSG_WORKER_REGISTER_REQ, STATUS_OK, reg_buf, (uint32_t)reg_len) : -1;
-    free(inventory);
-    free(reg_buf);
-
-    if (sent < 0) {
-        log_line("WORKER", "Error: Failed to send registration request.");
-        close(ctx->sock_fd);
-        ctx->sock_fd = -1;
-        return -1;
-    }
-
-    /* block for scheduler registration ack containing assigned worker ID */
-    MsgHeader resp_hdr;
+    MsgHeader hdr;
     void *payload = NULL;
-    int res = recv_msg(ctx->sock_fd, &resp_hdr, &payload);
-    if (res <= 0 || resp_hdr.msg_type != MSG_WORKER_REGISTER_RESP || resp_hdr.status != STATUS_OK || !payload) {
-        log_line("WORKER", "Error: Registration failed or invalid response from scheduler.");
-        if (payload) free(payload);
-        close(ctx->sock_fd);
-        ctx->sock_fd = -1;
-        return -1;
-    }
-
-    /* decode assigned worker ID (network byte order with host-order guard) */
-    WorkerRegisterRespPayload *reg_resp = (WorkerRegisterRespPayload *)payload;
-    int worker_id = (int)ntohl(reg_resp->worker_id);
-    if (worker_id <= 0 || worker_id > 1000000) {
-        worker_id = reg_resp->worker_id;
+    int id = -1;
+    if (send_msg(fd, MSG_WORKER_REGISTER_REQ, STATUS_OK, &request,
+                 (uint32_t)(sizeof(request.header) + cached * HASH_LEN)) == 0 &&
+        recv_msg(fd, &hdr, &payload, MAX_HANDSHAKE_BYTES) > 0 &&
+        hdr.msg_type == MSG_WORKER_REGISTER_RESP && hdr.status == STATUS_OK &&
+        payload && hdr.payload_len >= sizeof(IdPayload)) {
+        id = (int)from_be32(((IdPayload *)payload)->id);
     }
     free(payload);
-
-    ctx->id = worker_id;
-    ctx->registered = true;
-    ctx->drain_acked = false;
-
-    char tag[32];
-    snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
-    log_line(tag, "Registered successfully. ID: %d. Capacity: %d Cores, %dMB RAM, %d GPU.",
-             ctx->id, ctx->cores, ctx->ram_mb, ctx->gpu);
-    log_line(tag, "Heartbeat active. Waiting for jobs...");
-
-    /* scan local cache folder on connect/reconnect so scheduler skips re-uploading cached binaries */
-    worker_cache_send_report(ctx->sock_fd, ctx->id);
-
-    return 0;
+    return id;
 }
 
-/* wipe any local sandboxed jobs immediately if scheduler TCP connection dies */
-static void kill_running_jobs_on_disconnect(JobManager *jm) {
-    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
-        if (jm->jobs[i].is_running) {
-            kill(-jm->jobs[i].pid, SIGKILL);
-            kill(jm->jobs[i].pid, SIGKILL);
-            waitpid(jm->jobs[i].pid, NULL, 0);
-            cleanup_job_directory(jm->jobs[i].job_id);
-            jm->jobs[i].is_running = false;
-        }
+/* returns a registered connection, or -1 */
+static int connect_to_scheduler(const Options *options) {
+    char ip[64];
+    int port;
+
+    snprintf(worker_tag, sizeof(worker_tag), "WORKER");
+    log_line(worker_tag, "Looking for scheduler via UDP discovery (port %d)...", options->discovery_port);
+    int found = discover_scheduler(options->discovery_port, options->fallback_ip,
+                                   options->fallback_port, ip, &port);
+    if (found == DISCOVERY_ERROR) {
+        log_line(worker_tag, "Error: No discovery reply and no fallback address provided.");
+        return -1;
     }
-    jm->count = 0;
-    jm->prepared_job_id = 0; /* a new scheduler session may reuse job ids */
+    log_line(worker_tag, found == DISCOVERY_SUCCESS ? "Scheduler found at %s:%d."
+                                                    : "No discovery reply, using fallback %s:%d.", ip, port);
+
+    int fd = connect_tcp(ip, port);
+    if (fd < 0) {
+        log_line(worker_tag, "Error: Failed to connect to scheduler at %s:%d: %s", ip, port, strerror(errno));
+        return -1;
+    }
+
+    int id = register_worker(fd, options);
+    if (id < 0) {
+        log_line(worker_tag, "Error: Registration failed.");
+        close(fd);
+        return -1;
+    }
+
+    snprintf(worker_tag, sizeof(worker_tag), "WORKER %d", id);
+    log_line(worker_tag, "Registered successfully. ID: %d. Capacity: %d Cores, %dMB RAM, %d GPU.",
+             id, options->cores, options->ram_mb, options->gpu);
+    return fd;
 }
 
-/* send a heartbeat every 2s; also runs while a large binary is still arriving */
-static int heartbeat_if_due(WorkerContext *ctx) {
-    uint64_t now_ms = worker_get_time_ms();
-    if (now_ms - g_last_heartbeat_ms < HEARTBEAT_INTERVAL_SEC * 1000ULL) return 0;
-    g_last_heartbeat_ms = now_ms;
-    return job_manager_send_heartbeat(&g_job_mgr, ctx);
-}
-
-static void heartbeat_tick(void *arg) {
-    heartbeat_if_due((WorkerContext *)arg);
-}
-
-/* main event loop: poll scheduler socket + stdin, manage active jobs, send heartbeats */
-static void run_worker_loop(WorkerContext *ctx) {
-    char tag[32];
-    snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
-
-    struct pollfd pfd[2];
-    g_last_heartbeat_ms = worker_get_time_ms();
-    uint64_t drain_sent_ms = 0;
-    bool drain_notified = false;
-    bool stdin_open = true;
-
-    if (isatty(STDIN_FILENO)) {
+static void show_prompt(void) {
+    if (isatty(STDIN_FILENO) && !draining) {
         printf("worker> ");
         fflush(stdout);
     }
+}
 
-    while (ctx->running) {
-        /* on DRAINING, notify scheduler once and exit cleanly once 0 jobs remain */
-        if (ctx->draining) {
-            if (!drain_notified) {
-                log_line(tag, "Draining initiated locally.");
-                send_msg(ctx->sock_fd, MSG_WORKER_DRAIN_NOTIFY, STATUS_OK, NULL, 0);
-                drain_notified = true;
-                drain_sent_ms = worker_get_time_ms();
-            }
-            /* wait for the ack: a job dispatched just before the notice must still be run */
-            if (job_manager_active_count(&g_job_mgr) == 0 &&
-                (ctx->drain_acked || worker_get_time_ms() - drain_sent_ms > 3000)) {
-                log_line(tag, "Drain complete (0 active jobs). Exiting gracefully.");
-                close(ctx->sock_fd);
-                ctx->sock_fd = -1;
-                exit(0);
-            }
+/* the console accepts one command, `drain`. returns false at end of input */
+static bool read_console(void) {
+    static char line[64];
+    static size_t len;
+
+    char chunk[64];
+    ssize_t n = read(STDIN_FILENO, chunk, sizeof(chunk));
+    if (n <= 0) return n < 0 && errno == EINTR;
+
+    for (ssize_t i = 0; i < n; i++) {
+        if (chunk[i] != '\n') {
+            if (len < sizeof(line) - 1 && chunk[i] != ' ' && chunk[i] != '\r') line[len++] = chunk[i];
+            continue;
         }
+        line[len] = '\0';
+        len = 0;
+        if (strcmp(line, "drain") == 0) draining = 1;
+        show_prompt();
+    }
+    return true;
+}
 
-        /* enforce wall-clock deadlines, reap finished children, and stream output logs */
-        job_manager_check_timeouts_and_reap(&g_job_mgr, ctx);
-        job_manager_stream_output(&g_job_mgr, ctx);
+static void handle_message(const MsgHeader *hdr, void *payload, bool *drain_acked) {
+    int job_id = payload && hdr->payload_len >= sizeof(IdPayload)
+                     ? (int)from_be32(((IdPayload *)payload)->id) : 0;
 
-        /* watch both scheduler TCP socket and optional admin stdin */
-        pfd[0].fd = ctx->sock_fd;
-        pfd[0].events = POLLIN;
-        pfd[0].revents = 0;
-
-        pfd[1].fd = stdin_open ? STDIN_FILENO : -1;
-        pfd[1].events = POLLIN;
-        pfd[1].revents = 0;
-
-        /* 100ms poll tick keeps timeout checks, output streaming, and checkpoint scans responsive */
-        int poll_res = poll(pfd, 2, 100);
-        if (poll_res < 0) {
-            if (errno == EINTR) continue;
+    switch (hdr->msg_type) {
+        case MSG_WORKER_JOB_DISPATCH:
+            if (hdr->payload_len >= sizeof(DispatchPayload)) jobs_start(payload, hdr->payload_len);
             break;
-        }
-
-        /* check local worker console for 'drain' command */
-        if (stdin_open && (pfd[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-            char line[128];
-            if (fgets(line, sizeof(line), stdin)) {
-                /* trim whitespace around command */
-                size_t len = strlen(line);
-                while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' || line[len - 1] == ' ' || line[len - 1] == '\t')) {
-                    line[--len] = '\0';
-                }
-                char *cmd = line;
-                while (*cmd == ' ' || *cmd == '\t') cmd++;
-
-                if (strcmp(cmd, "drain") == 0) {
-                    ctx->draining = true;
-                }
-                if (isatty(STDIN_FILENO) && !ctx->draining) {
-                    printf("worker> ");
-                    fflush(stdout);
-                }
-            } else {
-                stdin_open = false;
-            }
-        }
-
-        /* handle incoming control messages from scheduler */
-        if (pfd[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-            MsgHeader hdr;
-            void *payload = NULL;
-            int r = recv_msg_tick(ctx->sock_fd, &hdr, &payload, heartbeat_tick, ctx);
-            if (r <= 0) {
-                log_line(tag, "Connection to scheduler dropped.");
-                if (payload) free(payload);
-                close(ctx->sock_fd);
-                ctx->sock_fd = -1;
-                ctx->registered = false;
-
-                /* kill local jobs before reconnecting as a fresh worker */
-                kill_running_jobs_on_disconnect(&g_job_mgr);
-                break;
-            }
-
-            /* dispatch new job, preload checkpoint state, kill canceled job, or migrate job */
-            if (hdr.msg_type == MSG_WORKER_JOB_DISPATCH && payload &&
-                hdr.payload_len >= sizeof(JobDispatchPayload)) {
-                job_manager_start_job(&g_job_mgr, ctx, (JobDispatchPayload *)payload, hdr.payload_len);
-            } else if (hdr.msg_type == MSG_WORKER_CHECKPOINT_DATA && payload &&
-                       hdr.payload_len >= sizeof(WorkerCheckpointDataPayload)) {
-                job_manager_handle_checkpoint_data(&g_job_mgr, ctx, (WorkerCheckpointDataPayload *)payload, hdr.payload_len);
-            } else if (hdr.msg_type == MSG_WORKER_JOB_KILL && payload &&
-                       hdr.payload_len >= sizeof(JobKillPayload)) {
-                JobKillPayload *kp = (JobKillPayload *)payload;
-                int kill_jid = ntohl(kp->job_id);
-                if (kill_jid <= 0) kill_jid = kp->job_id;
-                job_manager_cancel_job(&g_job_mgr, ctx, kill_jid);
-            } else if (hdr.msg_type == MSG_WORKER_JOB_MIGRATE_CMD && payload &&
-                       hdr.payload_len >= sizeof(JobMigrateCmdPayload)) {
-                JobMigrateCmdPayload *mp = (JobMigrateCmdPayload *)payload;
-                int mig_jid = ntohl(mp->job_id);
-                if (mig_jid <= 0) mig_jid = mp->job_id;
-                job_manager_migrate_job(&g_job_mgr, ctx, mig_jid);
-            } else if (hdr.msg_type == MSG_WORKER_DRAIN_ACK) {
-                ctx->drain_acked = true;
-            }
-
-            if (payload) free(payload);
-        }
-
-        /* tick job watchers again right after handling scheduler commands */
-        job_manager_check_timeouts_and_reap(&g_job_mgr, ctx);
-        job_manager_stream_output(&g_job_mgr, ctx);
-        job_manager_check_checkpoints(&g_job_mgr, ctx);
-
-        /* heartbeat with live telemetry */
-        if (heartbeat_if_due(ctx) < 0) {
-            log_line(tag, "Failed to send heartbeat. Connection lost.");
-            close(ctx->sock_fd);
-            ctx->sock_fd = -1;
-            ctx->registered = false;
-            kill_running_jobs_on_disconnect(&g_job_mgr);
+        case MSG_WORKER_JOB_KILL:
+            jobs_cancel(job_id);
             break;
-        }
+        case MSG_WORKER_JOB_MIGRATE:
+            jobs_migrate(job_id);
+            break;
+        case MSG_WORKER_DRAIN_ACK:
+            *drain_acked = true;
+            break;
+        default:
+            break;
     }
 }
 
-int main(int argc, char *argv[]) {
-    /* initialize worker state, active-job table, and local binary cache folder */
-    memset(&g_ctx, 0, sizeof(g_ctx));
-    job_manager_init(&g_job_mgr);
-    worker_cache_init(NULL);
-    g_ctx.discovery_port = DEFAULT_DISCOVERY_PORT;
-    g_ctx.running = true;
+/* returns true once drained, false if the connection was lost */
+static bool serve(int fd) {
+    static bool console_open = true;
+    uint64_t drain_sent_ms = 0;
+    bool drain_acked = false;
 
-    /* parse hardware flags (-cores, -ram, -gpu, -discovery-port) and optional <ip> <port> in any order */
-    for (int idx = 1; idx < argc; idx++) {
-        if (strcmp(argv[idx], "-cores") == 0 && idx + 1 < argc) {
-            g_ctx.cores = atoi(argv[++idx]);
-        } else if (strcmp(argv[idx], "-ram") == 0 && idx + 1 < argc) {
-            g_ctx.ram_mb = atoi(argv[++idx]);
-        } else if (strcmp(argv[idx], "-gpu") == 0 && idx + 1 < argc) {
-            g_ctx.gpu = atoi(argv[++idx]);
-        } else if (strcmp(argv[idx], "-discovery-port") == 0 && idx + 1 < argc) {
-            g_ctx.discovery_port = atoi(argv[++idx]);
-        } else if (argv[idx][0] != '-' && g_ctx.fallback_ip[0] == '\0') {
-            strncpy(g_ctx.fallback_ip, argv[idx], sizeof(g_ctx.fallback_ip) - 1);
-            if (idx + 1 < argc && argv[idx + 1][0] != '-') {
-                g_ctx.fallback_port = atoi(argv[++idx]);
+    jobs_connect(fd);
+    last_heartbeat_ms = monotonic_ms();
+    show_prompt();
+
+    for (;;) {
+        if (draining) {
+            if (!drain_sent_ms) {
+                log_line(worker_tag, "Draining initiated locally.");
+                send_msg(fd, MSG_WORKER_DRAIN_NOTIFY, STATUS_OK, NULL, 0);
+                drain_sent_ms = monotonic_ms();
             }
+            /* wait for the ack: a job dispatched just before the notice must still run */
+            if (jobs_active() == 0 &&
+                (drain_acked || monotonic_ms() - drain_sent_ms > DRAIN_ACK_WAIT_MS)) {
+                log_line(worker_tag, "Drain complete (0 active jobs). Exiting gracefully.");
+                return true;
+            }
+        }
+
+        struct pollfd pfd[2] = {
+            { .fd = fd, .events = POLLIN },
+            { .fd = console_open ? STDIN_FILENO : -1, .events = POLLIN },
+        };
+        if (poll(pfd, 2, TICK_MS) < 0 && errno != EINTR) return false;
+
+        if (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)) console_open = read_console();
+
+        if (pfd[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            MsgHeader hdr;
+            void *payload = NULL;
+            if (recv_msg_tick(fd, &hdr, &payload, MAX_FRAME_PAYLOAD, heartbeat_tick, NULL) <= 0) {
+                return false;
+            }
+            handle_message(&hdr, payload, &drain_acked);
+            free(payload);
+        }
+
+        jobs_tick();
+        if (heartbeat_if_due() < 0) return false;
+    }
+}
+
+static bool parse_options(int argc, char **argv, Options *options) {
+    *options = (Options){ .discovery_port = DEFAULT_DISCOVERY_PORT, .fallback_ip = "" };
+
+    for (int i = 1; i < argc; i++) {
+        bool has_value = i + 1 < argc;
+        if (strcmp(argv[i], "-cores") == 0 && has_value) {
+            options->cores = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "-ram") == 0 && has_value) {
+            options->ram_mb = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "-gpu") == 0 && has_value) {
+            options->gpu = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "-discovery-port") == 0 && has_value) {
+            options->discovery_port = atoi(argv[++i]);
+        } else if (argv[i][0] != '-' && !options->fallback_ip[0] && has_value) {
+            options->fallback_ip = argv[i];
+            options->fallback_port = atoi(argv[++i]);
         } else {
-            fprintf(stderr, "Unknown argument: %s\n", argv[idx]);
-            print_usage(argv[0]);
-            return 1;
+            return false;
         }
     }
+    return options->cores > 0 && options->ram_mb > 0 && options->gpu >= 0 && options->gpu <= MAX_GPUS;
+}
 
-    if (g_ctx.gpu < 0) g_ctx.gpu = 0;
-    if (g_ctx.cores <= 0 || g_ctx.ram_mb <= 0) {
-        print_usage(argv[0]);
+int main(int argc, char **argv) {
+    Options options;
+    if (!parse_options(argc, argv, &options)) {
+        fprintf(stderr, "Usage: %s [<scheduler_ip> <scheduler_port>] -cores <num> -ram <MB> "
+                        "[-gpu <num>] [-discovery-port <port>]\n", argv[0]);
         return 1;
     }
 
-    /* warn early when started unprivileged since setuid("nobody") requires root */
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    telemetry_clamp_to_hardware(&options.cores, &options.ram_mb);
+    if (cache_init() != 0 || sandbox_init() != 0) {
+        fprintf(stderr, "Error: cannot set up the cache or sandbox directory: %s\n", strerror(errno));
+        return 1;
+    }
     if (geteuid() != 0) {
-        log_line("WORKER", "Warning: Running without sudo/root. Jobs will run without privilege-dropping.");
+        log_line(worker_tag, "Warning: Running without sudo/root. Jobs will run without privilege-dropping.");
     }
 
-    /* clamp advertised cores and RAM down to actual host specs */
-    clamp_resources(&g_ctx.cores, &g_ctx.ram_mb);
-
-    /* wire SIGINT/SIGTERM to trigger graceful worker drain */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = sigint_handler;
+    /* Ctrl+C drains: running jobs finish, no new ones arrive */
+    struct sigaction sa = { .sa_handler = request_drain };
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
-    /* a vanished scheduler must surface as a send error, never kill the worker */
     signal(SIGPIPE, SIG_IGN);
 
-    /* exit on initial startup if no fallback exists, otherwise re-discover and reconnect after drops */
+    int status = 0;
     bool ever_connected = false;
-    while (g_ctx.running) {
-        if (worker_connect_and_register(&g_ctx) == 0) {
+    for (;;) {
+        int fd = connect_to_scheduler(&options);
+        if (fd >= 0) {
             ever_connected = true;
-            run_worker_loop(&g_ctx);
-        } else {
-            if (!g_ctx.running || g_ctx.draining) {
-                break;
-            }
-            if (!ever_connected && (g_ctx.fallback_ip[0] == '\0' || g_ctx.fallback_port <= 0)) {
-                return 1;
-            }
-            sleep(2);
+            bool drained = serve(fd);
+            close(fd);
+            if (drained) break;
+
+            /* a new scheduler session may reuse job ids, so nothing is carried over */
+            log_line(worker_tag, "Connection to scheduler lost.");
+            jobs_kill_all();
         }
+        if (draining) break;
+        if (!ever_connected && !options.fallback_ip[0]) {
+            status = 1;
+            break;
+        }
+        sleep(2);
+        if (draining) break;    /* Ctrl+C interrupts the wait */
     }
 
-    return 0;
+    sandbox_cleanup();
+    return status;
 }

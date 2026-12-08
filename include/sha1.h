@@ -5,7 +5,6 @@
 #include <stdint.h>
 
 #define SHA1_DIGEST_LEN     20
-#define SHA1_HEX_STRING_LEN 40
 
 typedef struct {
     uint32_t state[5];

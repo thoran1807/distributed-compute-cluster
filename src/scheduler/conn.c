@@ -1,18 +1,15 @@
-#include "sched_internal.h"
+/*
+ * Every accepted socket gets an outbound queue and one writer thread. Callers only enqueue,
+ * so a slow or frozen peer can never stall a thread that holds a scheduler lock, and frames
+ * from different threads never interleave.
+ */
+#include "scheduler.h"
 #include "socket_helper.h"
 #include "log.h"
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <arpa/inet.h>
 #include <sys/socket.h>
-
-/*
- * every accepted socket gets an outbound queue and one writer thread.
- * callers only enqueue, so a slow or frozen peer can never stall a thread that
- * holds a scheduler lock, and frames from different threads never interleave.
- */
+#include <unistd.h>
 
 #define CONN_MAX_FDS          4096
 #define CONN_LOG_BACKLOG_MAX  (8u * 1024u * 1024u)   /* drop live log chunks past this */
@@ -20,11 +17,9 @@
 
 typedef struct OutFrame {
     struct OutFrame *next;
-    char *head;              /* header + fixed payload */
+    char *head;              /* header + payload */
     size_t head_len;
-    BinBlob *blob;           /* optional binary bytes, shared not copied */
-    char *tail;              /* optional trailing bytes (checkpoint) */
-    size_t tail_len;
+    Program *program;        /* optional program bytes, shared not copied */
 } OutFrame;
 
 typedef struct {
@@ -34,7 +29,7 @@ typedef struct {
     pthread_t writer;
     OutFrame *first;
     OutFrame *last;
-    size_t queued_bytes;     /* head + tail bytes waiting, blobs excluded */
+    size_t queued_bytes;     /* bytes waiting, shared programs excluded */
     bool closing;
 } Conn;
 
@@ -44,8 +39,7 @@ static pthread_mutex_t g_conns_lock = PTHREAD_MUTEX_INITIALIZER;
 static void frame_free(OutFrame *f) {
     if (!f) return;
     free(f->head);
-    free(f->tail);
-    scheduler_blob_release(f->blob);
+    scheduler_program_release(f->program);
     free(f);
 }
 
@@ -62,13 +56,12 @@ static void *conn_writer_fn(void *arg) {
         }
         c->first = f->next;
         if (!c->first) c->last = NULL;
-        c->queued_bytes -= f->head_len + f->tail_len;
+        c->queued_bytes -= f->head_len;
         pthread_mutex_unlock(&c->lock);
 
         /* blocking sends happen here, outside every lock */
         bool ok = send_all(c->fd, f->head, f->head_len) == 0;
-        if (ok && f->blob) ok = send_all(c->fd, f->blob->data, f->blob->size) == 0;
-        if (ok && f->tail_len) ok = send_all(c->fd, f->tail, f->tail_len) == 0;
+        if (ok && f->program) ok = send_all(c->fd, f->program->data, f->program->size) == 0;
         frame_free(f);
 
         /* a failed write means the peer is gone, wake the reader so it cleans up */
@@ -112,7 +105,7 @@ static void conn_enqueue(int fd, OutFrame *f, bool droppable) {
     }
 
     pthread_mutex_lock(&c->lock);
-    size_t bytes = f->head_len + f->tail_len;
+    size_t bytes = f->head_len;
     if (droppable && c->queued_bytes + bytes > CONN_LOG_BACKLOG_MAX) {
         /* follower cannot keep up, skip this chunk instead of growing forever */
         frame_free(f);
@@ -136,18 +129,14 @@ static OutFrame *frame_new(uint16_t type, uint16_t status, const void *payload,
                            uint32_t len, uint32_t extra_len) {
     OutFrame *f = calloc(1, sizeof(*f));
     if (!f) return NULL;
-    f->head_len = sizeof(MsgHeader) + len;
+    f->head_len = sizeof(WireHeader) + len;
     f->head = malloc(f->head_len);
     if (!f->head) {
         free(f);
         return NULL;
     }
 
-    MsgHeader hdr;
-    hdr.magic = htonl(PROTO_MAGIC);
-    hdr.msg_type = htons(type);
-    hdr.status = htons(status);
-    hdr.payload_len = htonl(len + extra_len);
+    WireHeader hdr = wire_header(type, status, len + extra_len);
     memcpy(f->head, &hdr, sizeof(hdr));
     if (len > 0 && payload) memcpy(f->head + sizeof(hdr), payload, len);
     return f;
@@ -163,25 +152,14 @@ void scheduler_conn_send_log(int fd, const void *payload, uint32_t len) {
     if (f) conn_enqueue(fd, f, true);
 }
 
-/* dispatch frame = fixed struct + binary bytes + checkpoint bytes */
-void scheduler_conn_send_dispatch(int fd, const JobDispatchPayload *dp, BinBlob *blob,
-                                  const void *cp, uint32_t cp_len) {
-    uint32_t extra = (blob ? blob->size : 0) + cp_len;
-    OutFrame *f = frame_new(MSG_WORKER_JOB_DISPATCH, STATUS_OK, dp, sizeof(*dp), extra);
+void scheduler_conn_send_program(int fd, uint16_t type, const void *payload, uint32_t len,
+                                 Program *program) {
+    OutFrame *f = frame_new(type, STATUS_OK, payload, len, program ? program->size : 0);
     if (!f) {
-        scheduler_blob_release(blob);
+        scheduler_program_release(program);
         return;
     }
-    f->blob = blob; /* frame now owns the caller's reference */
-    if (cp_len > 0) {
-        f->tail = malloc(cp_len);
-        if (!f->tail) {
-            frame_free(f);
-            return;
-        }
-        memcpy(f->tail, cp, cp_len);
-        f->tail_len = cp_len;
-    }
+    f->program = program;
     conn_enqueue(fd, f, false);
 }
 

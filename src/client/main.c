@@ -6,13 +6,14 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <signal.h>
 #include <poll.h>
 #include <sys/socket.h>
 
 /* discover scheduler via UDP broadcast first, using optional IP:port only as fallback */
 static int perform_discovery(int discovery_port, const char *fallback_ip, int fallback_port, char *out_ip, int *out_port) {
     printf("[Client] Looking for Scheduler via UDP discovery (port %d)...\n", discovery_port);
-    int dres = client_discover_scheduler(discovery_port, fallback_ip, fallback_port, out_ip, out_port, "client");
+    int dres = discover_scheduler(discovery_port, fallback_ip, fallback_port, out_ip, out_port);
     if (dres == DISCOVERY_SUCCESS) {
         printf("[Client] Scheduler found at %s:%d.\n", out_ip, *out_port);
         return 0;
@@ -25,27 +26,18 @@ static int perform_discovery(int discovery_port, const char *fallback_ip, int fa
     }
 }
 
-/* send username login handshake and wait for scheduler acknowledgment */
+/* log in and wait for the acknowledgment */
 static int send_login_request(int fd, const char *username) {
-    LoginReqPayload login_req;
-    memset(&login_req, 0, sizeof(login_req));
-    snprintf(login_req.username, sizeof(login_req.username), "%s", username);
+    LoginPayload req = {0};
+    snprintf(req.username, sizeof(req.username), "%s", username);
 
-    if (send_msg(fd, MSG_CLIENT_LOGIN_REQ, STATUS_OK, &login_req, sizeof(login_req)) < 0) {
-        fprintf(stderr, "[Client] Failed to send login request to scheduler.\n");
-        return -1;
-    }
-
-    MsgHeader resp_hdr;
+    MsgHeader hdr;
     void *payload = NULL;
-    int res = recv_msg(fd, &resp_hdr, &payload);
-    if (res <= 0 || resp_hdr.status != STATUS_OK) {
-        fprintf(stderr, "[Client] Login rejected by scheduler.\n");
-        if (payload) free(payload);
-        return -1;
-    }
-    if (payload) free(payload);
-    return 0;
+    bool ok = send_msg(fd, MSG_CLIENT_LOGIN_REQ, STATUS_OK, &req, sizeof(req)) == 0 &&
+              recv_msg(fd, &hdr, &payload, MAX_HANDSHAKE_BYTES) > 0 && hdr.status == STATUS_OK;
+    free(payload);
+    if (!ok) fprintf(stderr, "[Client] Login rejected by scheduler.\n");
+    return ok ? 0 : -1;
 }
 
 /* auto-reconnect loop when scheduler connection drops: re-discover, reconnect TCP, and re-login seamlessly */
@@ -53,7 +45,7 @@ static int reconnect_scheduler(int discovery_port, const char *fallback_ip, int 
     printf("\n[Client] Connection lost. Reconnecting...\n");
     while (1) {
         sleep(1);
-        int dres = client_discover_scheduler(discovery_port, fallback_ip, fallback_port, out_ip, out_port, "client");
+        int dres = discover_scheduler(discovery_port, fallback_ip, fallback_port, out_ip, out_port);
         if (dres != DISCOVERY_ERROR) {
             int fd = connect_tcp(out_ip, *out_port);
             if (fd >= 0) {
@@ -145,11 +137,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    /* catch Ctrl+C so logs -f exits gracefully without killing the whole client REPL */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = client_sigint_handler;
-    sigaction(SIGINT, &sa, NULL);
+    client_install_sigint_handler();
     signal(SIGPIPE, SIG_IGN);
 
     /* find scheduler via UDP broadcast first */
@@ -206,7 +194,7 @@ int main(int argc, char *argv[]) {
         char line[1024];
         /* drain any buffered commands read in a previous batch before calling poll */
         if (get_next_stdin_line(line, sizeof(line))) {
-            if (client_dispatch_command(sock_fd, username, line)) {
+            if (client_run_command(sock_fd, line)) {
                 break;
             }
             printf("client> ");
@@ -222,12 +210,7 @@ int main(int argc, char *argv[]) {
 
         int pret = poll(pfd, 2, -1);
         if (pret < 0) {
-            if (errno == EINTR) {
-                if (g_got_sigint) {
-                    g_got_sigint = 0;
-                }
-                continue;
-            }
+            if (errno == EINTR) continue;
             break;
         }
 
@@ -235,26 +218,21 @@ int main(int argc, char *argv[]) {
         if (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)) {
             MsgHeader hdr;
             void *payload = NULL;
-            int n = recv_msg(sock_fd, &hdr, &payload);
-            if (n <= 0) {
-                /* re-run discovery and auto re-login transparently under the same username */
+            if (recv_msg(sock_fd, &hdr, &payload, MAX_FRAME_PAYLOAD) <= 0) {
+                /* find the scheduler again and log back in under the same name */
                 close(sock_fd);
-                sock_fd = reconnect_scheduler(discovery_port, fallback_ip, fallback_port, username, active_ip, &active_port);
+                sock_fd = reconnect_scheduler(discovery_port, fallback_ip, fallback_port, username,
+                                              active_ip, &active_port);
                 printf("client> ");
                 fflush(stdout);
                 continue;
             }
 
-            if (hdr.msg_type == MSG_EVENT_PUSH && payload != NULL) {
-                EventPushPayload *evt = (EventPushPayload *)payload;
-                if (strncmp(evt->event_text, "[Event]", 7) == 0) {
-                    printf("\n%s\nclient> ", evt->event_text);
-                } else {
-                    printf("\n[Event] %s\nclient> ", evt->event_text);
-                }
+            if (hdr.msg_type == MSG_EVENT_PUSH && payload) {
+                printf("\n%s\nclient> ", (const char *)payload);
                 fflush(stdout);
             }
-            if (payload) free(payload);
+            free(payload);
         }
 
         /* read and execute user CLI input when ready */
@@ -266,7 +244,7 @@ int main(int argc, char *argv[]) {
                 break;
             }
             if (ret == 1) {
-                if (client_dispatch_command(sock_fd, username, line)) {
+                if (client_run_command(sock_fd, line)) {
                     break;
                 }
                 printf("client> ");

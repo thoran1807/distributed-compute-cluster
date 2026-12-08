@@ -103,7 +103,7 @@ static void digest_to_hex(const uint8_t digest[SHA1_DIGEST_LEN], char *out_hex) 
     for (int i = 0; i < SHA1_DIGEST_LEN; i++) {
         snprintf(out_hex + i * 2, 3, "%02x", digest[i]);
     }
-    out_hex[SHA1_HEX_STRING_LEN] = '\0';
+    out_hex[SHA1_DIGEST_LEN * 2] = '\0';
 }
 
 /* hash an in-memory buffer into a 40-char SHA-1 hex string */
