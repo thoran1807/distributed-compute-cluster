@@ -1,14 +1,8 @@
-*.o
-*.exe
+/build/
 /scheduler
 /worker
 /client
-/tmp/
 /cache/
+/tests/jobs/testjob
+__pycache__/
 *.log
-
-# Local test suite & scratch dirs
-/tests/
-/sample_test/
-/cache_w1/
-/cache_w2/

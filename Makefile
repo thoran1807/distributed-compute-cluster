@@ -1,55 +1,37 @@
-CC ?= gcc
-CFLAGS ?= -Wall -Wextra -pthread -Iinclude -Isrc/scheduler -Isrc/worker -Isrc/client -O2 -g
-LDFLAGS ?= -pthread
+CFLAGS ?= -O2 -g
+override CPPFLAGS += -Iinclude
+override CFLAGS += -Wall -Wextra -pthread -MMD -MP
+override LDFLAGS += -pthread
 
-COMMON_SRCS = src/common/socket_helper.c src/common/log.c src/common/discovery.c src/common/sha1.c
-COMMON_OBJS = $(COMMON_SRCS:.c=.o)
+# make clean && make test SANITIZE=address,undefined
+ifdef SANITIZE
+override CFLAGS += -fsanitize=$(SANITIZE) -fno-omit-frame-pointer -fno-sanitize-recover=all
+override LDFLAGS += -fsanitize=$(SANITIZE)
+endif
 
-CLIENT_SRCS = src/client/main.c src/client/submit.c src/client/commands.c src/client/events.c
-CLIENT_OBJS = $(CLIENT_SRCS:.c=.o)
+BINARIES = scheduler worker client
+objects = $(patsubst src/%.c,build/%.o,$(wildcard src/$(1)/*.c))
+COMMON = $(call objects,common)
 
-SCHED_CORE_SRCS = src/scheduler/lifecycle.c src/scheduler/workers.c src/scheduler/clients.c \
-                  src/scheduler/logs.c src/scheduler/cache_index.c src/scheduler/checkpoints.c \
-                  src/scheduler/dependencies.c src/scheduler/preemption.c src/scheduler/cron.c \
-                  src/scheduler/queue.c src/scheduler/job_control.c src/scheduler/schedule.c \
-                  src/scheduler/worker_session.c src/scheduler/client_session.c src/scheduler/server.c \
-                  src/scheduler/conn.c src/scheduler/binaries.c
-SCHED_CORE_OBJS = $(SCHED_CORE_SRCS:.c=.o)
-SCHEDULER_SRCS = src/scheduler/main.c $(SCHED_CORE_SRCS)
-SCHEDULER_OBJS = $(SCHEDULER_SRCS:.c=.o)
+.PHONY: all test clean
 
-WORKER_SRCS = src/worker/main.c src/worker/clamping.c src/worker/sandbox.c src/worker/job_runner.c src/worker/job_output.c src/worker/checkpoint.c src/worker/telemetry.c src/worker/cache.c
-WORKER_OBJS = $(WORKER_SRCS:.c=.o)
+all: $(BINARIES)
 
-ALL_TARGETS = scheduler worker client
+.SECONDEXPANSION:
+$(BINARIES): $$(call objects,$$@) $(COMMON)
+	$(CC) $(LDFLAGS) $^ -o $@
 
-.PHONY: all clean
+build/%.o: src/%.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-all: $(ALL_TARGETS)
+tests/jobs/testjob: tests/jobs/testjob.c
+	$(CC) -O0 -g -Wall -Wextra $< -o $@
 
-# rebuild everything when a header changes, struct layouts are shared between files
-$(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(CLIENT_OBJS): $(wildcard include/*.h src/*/*.h)
-
-src/common/%.o: src/common/%.c
-	$(CC) $(CFLAGS) -c $< -o $@
-
-src/worker/%.o: src/worker/%.c
-	$(CC) $(CFLAGS) -c $< -o $@
-
-src/scheduler/%.o: src/scheduler/%.c
-	$(CC) $(CFLAGS) -c $< -o $@
-
-src/client/%.o: src/client/%.c
-	$(CC) $(CFLAGS) -c $< -o $@
-
-scheduler: $(SCHEDULER_OBJS) $(COMMON_OBJS)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
-
-worker: $(WORKER_OBJS) $(COMMON_OBJS)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
-
-client: $(CLIENT_OBJS) $(COMMON_OBJS)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+test: all tests/jobs/testjob
+	python3 -m unittest discover -s tests -v
 
 clean:
-	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(CLIENT_OBJS) *.exe
+	rm -rf build $(BINARIES) tests/jobs/testjob
+
+-include $(wildcard build/*/*.d)
