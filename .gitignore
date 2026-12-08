@@ -1,0 +1,14 @@
+*.o
+*.exe
+/scheduler
+/worker
+/client
+/tmp/
+/cache/
+*.log
+
+# Local test suite & scratch dirs
+/tests/
+/sample_test/
+/cache_w1/
+/cache_w2/
