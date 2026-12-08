@@ -204,4 +204,6 @@ src/common/     sockets, discovery, SHA-1, logging
 tests/          end-to-end, resilience, isolation and protocol tests
 ```
 
-A team project; contributors are credited in the commit history.
+## License
+
+[MIT](LICENSE)
