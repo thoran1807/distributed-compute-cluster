@@ -13,6 +13,8 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TIMEOUT = float(os.environ.get("DCC_TEST_TIMEOUT", "20"))
+# printed by a sanitized build when it finds a bug, whether or not a test noticed
+SANITIZER_REPORT = re.compile(r"(AddressSanitizer|LeakSanitizer|ThreadSanitizer|runtime error):")
 
 
 def free_port(kind=socket.SOCK_STREAM):
@@ -78,6 +80,9 @@ class Process:
         self.reader.join(timeout=5)
         self.proc.stdin.close()
         self.proc.stdout.close()
+        report = SANITIZER_REPORT.search(self.output)
+        if report:
+            raise AssertionError("sanitizer report: " + self.output[report.start():][:4000])
 
 
 class Client(Process):
@@ -149,9 +154,9 @@ class ClusterTest(unittest.TestCase):
         worker.id = int(worker.expect(r"Registered successfully\. ID: (\d+)").group(1))
         return worker
 
-    def start_client(self, user="alice"):
+    def start_client(self, user="alice", cwd=None):
         client = self._spawn(Client, [
             os.path.join(ROOT, "client"), "-user", user,
-            "-discovery-port", str(self.discovery)])
+            "-discovery-port", str(self.discovery)], cwd=cwd)
         client.expect(rf"Logged in as {user}\.[\s\S]*client> ")
         return client

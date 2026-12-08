@@ -72,6 +72,27 @@ int main(int argc, char **argv) {
         wait(NULL);
     } else if (strcmp(mode, "count") == 0) {
         return count(n);
+    } else if (strcmp(mode, "orphan") == 0 && argc > 2) {
+        /* leaves a process behind that would create a file if it were allowed to live */
+        if (fork() == 0) {
+            sleep(2);
+            FILE *f = fopen(argv[2], "w");
+            if (f) fclose(f);
+            _exit(0);
+        }
+    } else if (strcmp(mode, "linkstate") == 0 && argc > 2) {
+        /* points the checkpoint at a file the job does not own */
+        char state[512];
+        snprintf(state, sizeof(state), "%s/state", getenv("DCC_CHECKPOINT_DIR"));
+        if (symlink(argv[2], state) != 0) return 1;
+        sleep(1);
+    } else if (strcmp(mode, "env") == 0 && argc > 2) {
+        const char *value = getenv(argv[2]);
+        printf("%s=%s\n", argv[2], value ? value : "(unset)");
+    } else if (strcmp(mode, "pwd") == 0) {
+        char cwd[512];
+        if (!getcwd(cwd, sizeof(cwd))) return 1;
+        printf("cwd=%s\n", cwd);
     } else if (strcmp(mode, "whoami") == 0) {
         printf("uid=%d\n", (int)getuid());
     } else if (strcmp(mode, "write") == 0 && argc > 2) {
